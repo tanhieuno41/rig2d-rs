@@ -1,0 +1,9 @@
+{
+  "skeleton": { "spine": "4.2.43", "x": -100, "y": -100, "width": 200, "height": 200, "fps": 30 },
+  "bones": [ { "name": "root" }, { "name": "left", "parent": "root", "x": -40 }, { "name": "right", "parent": "root", "x": 40 } ],
+  "slots": [ { "name": "sl", "bone": "left", "attachment": "body" }, { "name": "sr", "bone": "right", "attachment": "turn" } ],
+  "skins": [ { "name": "default", "attachments": {
+      "sl": { "body": { "x": 0, "y": 0, "width": 64, "height": 64 } },
+      "sr": { "turn": { "x": 0, "y": 0, "width": 64, "height": 64 } } } } ],
+  "animations": {}
+}

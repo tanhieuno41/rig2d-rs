@@ -1,0 +1,10 @@
+[package]
+name = "rig2d-core"
+description = "2D skeletal animation engine: Spine-JSON project model, pose evaluation, constraints, mesh and weight math."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

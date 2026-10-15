@@ -1,0 +1,18 @@
+[package]
+name = "rig2d-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rig2d"
+path = "src/main.rs"
+
+[dependencies]
+rig2d-core = { path = "../rig2d-core" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
