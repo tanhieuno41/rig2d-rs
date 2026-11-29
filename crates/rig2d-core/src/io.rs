@@ -325,12 +325,16 @@ pub struct RegionUv {
 
 impl RegionUv {
     /// Map a logical attachment UV (u right, v down from the image top) to page UV.
+    ///
+    /// `region.degrees == 90` in the reference assigns the four corners
+    /// `(u2,v2) (u,v2) (u,v) (u2,v)` to bottom-left, top-left, top-right and
+    /// bottom-right. Solving that for the logical axes gives `u` running down the
+    /// page rect and `v` running back across it — the opposite of the guess that
+    /// logical x runs down and y across.
     pub fn map(&self, u: f64, v: f64) -> (f32, f32) {
         if self.rotate {
-            // The logical image was rotated 90° clockwise when stored, so logical
-            // x runs down the stored rect and logical y runs back across it.
-            let x = self.u0 + (self.u1 - self.u0) * (1.0 - v);
-            let y = self.v0 + (self.v1 - self.v0) * u;
+            let x = self.u0 + (self.u1 - self.u0) * v;
+            let y = self.v0 + (self.v1 - self.v0) * (1.0 - u);
             (x as f32, y as f32)
         } else {
             let x = self.u0 + (self.u1 - self.u0) * u;
@@ -354,12 +358,16 @@ pub fn region_uv(atlas: &AtlasFile, name: &str, index: i32, page_w: f64, page_h:
         .find(|r| r.name == wanted)
         .or_else(|| atlas.regions.iter().find(|r| r.name == name))?;
     let page = region.page.clone().unwrap_or_default();
+    // `bounds` gives the region's size in its own orientation. When it is stored
+    // rotated the page rect has width and height swapped, which is what the
+    // reference does when it computes `u2`/`v2`.
+    let (pw, ph) = if region.rotate { (region.h, region.w) } else { (region.w, region.h) };
     Some(RegionUv {
         page,
         u0: region.x / page_w,
         v0: region.y / page_h,
-        u1: (region.x + region.w) / page_w,
-        v1: (region.y + region.h) / page_h,
+        u1: (region.x + pw) / page_w,
+        v1: (region.y + ph) / page_h,
         rotate: region.rotate,
     })
 }
@@ -515,13 +523,24 @@ tail
         let (u, v) = plain.map(1.0, 1.0);
         assert!((u - 0.3).abs() < 1e-6 && (v - 0.3).abs() < 1e-6, "{u},{v}");
 
-        // A rotated region: logical x runs down the stored rect, logical y across it.
+        // A rotated region: the page rect has width and height swapped, because
+        // `bounds` gives the size in the region's own orientation.
         let turned = region_uv(&atlas, "turned", -1, 100.0, 50.0).unwrap();
         assert!(turned.rotate);
-        let (u, v) = turned.map(0.0, 0.0);
-        assert!((u - 0.5).abs() < 1e-6 && (v - 0.1).abs() < 1e-6, "logical top-left -> stored top-right: {u},{v}");
-        let (u, v) = turned.map(1.0, 1.0);
-        assert!((u - 0.4).abs() < 1e-6 && (v - 0.5).abs() < 1e-6, "logical bottom-right -> stored bottom-left: {u},{v}");
+        assert_eq!(
+            (turned.u0, turned.v0, turned.u1, turned.v1),
+            (0.4, 0.1, 0.6, 0.3),
+            "20 wide by 10 tall on the page, not 10 by 20"
+        );
+        // The four corners must land where the reference puts them:
+        // bottom-left (u2,v2), top-left (u,v2), top-right (u,v), bottom-right (u2,v).
+        let close = |got: (f32, f32), want: (f64, f64)| {
+            (got.0 as f64 - want.0).abs() < 1e-6 && (got.1 as f64 - want.1).abs() < 1e-6
+        };
+        assert!(close(turned.map(0.0, 1.0), (0.6, 0.3)), "bottom-left: {:?}", turned.map(0.0, 1.0));
+        assert!(close(turned.map(0.0, 0.0), (0.4, 0.3)), "top-left: {:?}", turned.map(0.0, 0.0));
+        assert!(close(turned.map(1.0, 0.0), (0.4, 0.1)), "top-right: {:?}", turned.map(1.0, 0.0));
+        assert!(close(turned.map(1.0, 1.0), (0.6, 0.1)), "bottom-right: {:?}", turned.map(1.0, 1.0));
 
         // Frame variants and path stems.
         assert_eq!(region_uv(&atlas, "walk", 1, 100.0, 50.0).unwrap().v0, 0.6);

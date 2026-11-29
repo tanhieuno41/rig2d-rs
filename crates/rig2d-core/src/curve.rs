@@ -546,14 +546,23 @@ impl DeformKey {
 impl F64Prop {
     /// Which channel of the timeline's curve this property reads.
     ///
-    /// Bone timelines are the multi-channel case: `translate`, `scale` and `shear`
-    /// carry one curve run for `x` and another for `y`. Constraint timelines store a
-    /// single curve per key, so every property reads channel 0.
+    /// Bone timelines carry one run for `x` and another for `y`. Constraint
+    /// timelines carry one run **per property**, in the order the reference reads
+    /// them: an IK key with eight numbers is `mix` then `softness`, and reading
+    /// `softness` off channel 0 gives it the `mix` easing.
     pub fn channel(self) -> usize {
         match self {
-            F64Prop::Y => 1,
+            F64Prop::Y | F64Prop::Softness | F64Prop::TranslateMix | F64Prop::Spacing => 1,
+            F64Prop::ScaleMix => 2,
+            F64Prop::ShearMix => 3,
             _ => 0,
         }
+    }
+
+    /// `compress` and `stretch` are booleans in the reference: `IkConstraintTimeline`
+    /// takes the frame's value as is and never interpolates it.
+    pub fn stepped(self) -> bool {
+        matches!(self, F64Prop::Compress | F64Prop::Stretch)
     }
 }
 
@@ -628,6 +637,21 @@ pub fn eval_f64_default<K: F64Props>(keys: &[K], prop: F64Prop, time: f64, defau
     }
     let (a, b) = segment_idx(&idx, keys, time)?;
     Some(segment_value(keys, a, b, time, prop, default))
+}
+
+/// The value in force at `time` for a channel the reference never interpolates.
+pub fn eval_f64_stepped<K: F64Props>(keys: &[K], prop: F64Prop, time: f64, default: f64) -> Option<f64> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut value = keys[0].prop(prop).unwrap_or(default);
+    for k in keys {
+        if k.time() > time {
+            break;
+        }
+        value = k.prop(prop).unwrap_or(default);
+    }
+    Some(value)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::color::parse_color;
-use crate::curve::{eval_f64_default, eval_bool, eval_color, eval_deform, eval_f64, eval_name, eval_two_color, BoolProp, DeformProp, EventKey, F64Prop, NameKey, SlotOffset};
+use crate::curve::{eval_f64_default, eval_f64_stepped, eval_bool, eval_color, eval_deform, eval_f64, eval_name, eval_two_color, BoolProp, DeformProp, EventKey, F64Prop, NameKey, SlotOffset};
 use crate::model::{AttachmentData, AttachmentKind, Project};
 
 pub const RAD: f64 = std::f64::consts::PI / 180.0;
@@ -1948,7 +1948,12 @@ impl<'a> Skeleton<'a> {
             // means mix 1, not mix 0. Reading them all as zero silently switched the
             // constraint off.
             let apply = |prop: F64Prop, default: f64, set: &mut Option<f64>| {
-                if let Some(v) = eval_f64_default(keys, prop, time, default) {
+                let v = if prop.stepped() {
+                    eval_f64_stepped(keys, prop, time, default)
+                } else {
+                    eval_f64_default(keys, prop, time, default)
+                };
+                if let Some(v) = v {
                     *set = Some(v);
                 }
             };
