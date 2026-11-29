@@ -1,139 +1,105 @@
 # Soát toạ độ và animation — báo cáo
 
-Ngày: 2026-11-29. Trọng tài: mã nguồn runtime chính thức của Esoteric Software (nhánh 4.2),
-cộng một bản port Python độc lập (`tools/reference_pose.py`) đọc đúng ngữ nghĩa timeline.
+Ngày: 2026-11-29 (bản 2). Trọng tài: mã nguồn runtime chính thức của Esoteric Software
+(`Animation.ts`, `CurveTimeline`, `SkeletonJson.readCurve`, `Bone.ts`, `IkConstraint`,
+`TransformConstraint`, `PathConstraint`), cộng các bản port Python độc lập trong `tools/`.
 
 ## Cách đo
 
-Hai phép đo, vì setup pose không đủ để bắt lỗi animation:
+Ba phép đo, vì mỗi phép bắt được một loại lỗi khác nhau:
 
 1. `examples/dump_bones.rs` — ma trận thế giới ở setup pose, so với `tools/reference_bones.py`.
-2. `examples/dump_pose.rs` — ma trận thế giới ở **nhiều thời điểm** của một animation, so với
-   `tools/reference_pose.py`. Đây mới là phép thử bắt được "animation nhảy loạn".
+2. `examples/dump_pose.rs` — ma trận thế giới ở **nhiều thời điểm**, so với `tools/reference_pose.py`.
+3. `tools/find_jumps.py` — lấy mẫu dày 60 fps rồi tìm khung hình có bước nhảy **cô lập** so với
+   các khung lân cận. Phép này không cần bản tham chiếu nên bắt được cả lỗi mà bản tham chiếu
+   cũng mắc phải.
 
-Fixtures: `spineboy-pro.json` (Spine 4.2.22, chính thức, 67 bone, 7 IK + 8 transform) và
-`1_Khunglong_rt.json` của bạn (Spine 3.8.99, 29 bone, 2 IK).
+Fixtures: `spineboy-pro.json` (4.2.22, 67 bone) và `1_Khunglong_rt.json` (3.8.99, 29 bone).
 
-## Bốn lỗi tìm được
+## Lỗi tìm được ở bản này
 
-### 1. Bộ lấy mẫu bỏ qua key thiếu thuộc tính (nặng nhất — chính là "nhảy loạn")
+### 1. Curve lưu toạ độ tuyệt đối, không phải chuẩn hoá (nguyên nhân chính)
 
-Định dạng chỉ ghi một kênh khi nó **đổi**. Key thiếu `x` nghĩa là **x = 0** tại khung đó.
+`Curve` chỉ giữ **4 số đầu** của mảng, và coi chúng là control point chuẩn hoá 0..1. Cả hai đều sai:
 
-Code cũ lọc bỏ mọi key không khai báo thuộc tính đang hỏi:
+**a. Mảng có 4 số cho *mỗi kênh*.** `translate`/`scale`/`shear` có 2 kênh nên mảng có 8 số.
+Đọc 4 số đầu rồi dùng chung cho cả `x` và `y` khiến kênh `y` chạy bằng easing của `x`.
+spineboy có **172 timeline** như vậy.
 
-```rust
-fn defining(keys, prop) -> Vec<usize> {
-    (0..keys.len()).filter(|i| keys[i].prop(prop).is_some()).collect()   // sai
-}
-```
+**b. Control point nằm trong không gian (time, value) tuyệt đối.** Một key rotate từ -32.82° tới
+-70.59° mang `cy1 = -42.69` — đó là **độ**, không phải phân số. Đưa số này vào công thức
+chuẩn hoá làm giá trị nổ tung: `rear-foot-target` nhảy từ -105 lên **10547** đơn vị.
 
-Hậu quả: những khung bị bỏ đi không còn tham gia nội suy, nên giá trị **nhảy cóc** qua chúng.
-Trong spineboy có **172 timeline** bị ảnh hưởng:
+Thuật toán đúng (`CurveTimeline.setBezier` + `getBezierValue`): Spine làm phẳng mỗi đường cong
+thành **9 điểm mẫu** bằng sai phân tiến, rồi đọc lại bằng nội suy tuyến tính. Đã port nguyên văn.
 
-| Kênh | Số timeline có key bị bỏ trống |
-|---|---|
-| rotate | 64 |
-| translate.y | 39 |
-| translate.x | 35 |
-| scale.x / scale.y | 16 / 16 |
-| shear.x | 2 |
+### 2. 3.8 và 4.x dùng **hai quy ước khác nhau**
 
-Ví dụ cụ thể — `death.rear-upper-arm.translate`:
+Đây là lý do con rồng (3.8) chạy được còn spineboy (4.2) thì không, và ngược lại:
 
-```json
-[{"time":0.4667}, {"time":0.6667,"x":-35.02,"y":-16.62}]
-```
-
-Key đầu không có `x`/`y`. Đúng phải là 0 → 0.4667 giữ nguyên gốc rồi mới đi tới -35.02.
-Code cũ bỏ hẳn key 0.4667 nên nội suy sai toàn bộ đoạn.
-
-Đã sửa: mọi key đều tham gia; key thiếu kênh đóng góp giá trị mặc định.
-
-### 2. Rotate của Spine 4.x ghi bằng `"value"`, không phải `"angle"`
-
-4.1 trở lên đổi tên trường. Struct chỉ có `angle`, nên **mọi animation 4.x xoay về 0**:
-
-```rust
-#[serde(alias = "value")]   // thêm vào
-pub angle: f64,
-```
-
-3.8 ghi `"angle"`, 4.x ghi `"value"` — giờ đọc được cả hai.
-
-### 3. Scale thiếu kênh phải mặc định 1, không phải 0
-
-`eval_f64` dùng `unwrap_or(0.0)` chung cho mọi kênh. Với scale, key thiếu `x` nghĩa là
-**hệ số 1**; đọc thành 0 làm bone bị bóp về 0 rồi bung ra — đúng kiểu "giật".
-Thêm `eval_f64_default(keys, prop, time, default)` và dùng `1.0` cho scale.
-
-### 4. `inherit` chưa từng được áp dụng
-
-Hai lỗi chồng nhau: engine không có khái niệm này, **và** trường không được đọc vì struct
-đặt tên `transform` trong khi file ghi `"inherit"`, thiếu `rename`.
-
-Hậu quả: `back-foot-tip` / `front-foot-tip` của spineboy khai báo `noRotationOrReflection`
-(giữ bàn chân phẳng khi chân vung) nhưng bị xoay theo cha — lệch **74.1** và **61.4** đơn vị.
-
-Đã port đủ 5 nhánh theo `Bone.java`, đọc được cả `inherit` (4.x) lẫn
-`inheritRotation`/`inheritScale` (3.8).
-
-## Bốn solver viết lại theo source
-
-| Solver | Trước | Sau |
+| | 3.8 | 4.2 |
 |---|---|---|
-| IK 1-bone & 2-bone | giải tam giác bằng `acos` | port nguyên `IkConstraint.apply` |
-| Transform constraint | sửa `pose.rotation` trực tiếp | sửa ma trận thế giới + `updateAppliedTransform()` |
-| Path constraint | tra `lengths` lệch một bậc | đi đúng polyline đã làm phẳng |
-| `updateAppliedTransform` | không có | port từ `Bone.java` |
+| Dạng ghi | `curve`/`c2`/`c3`/`c4` (hoặc mảng 4 số) | mảng 4 số **mỗi kênh** |
+| Không gian | **chuẩn hoá** 0..1 | **tuyệt đối** (time, value) |
+| Dùng chung | một run cho mọi kênh | mỗi kênh một run |
 
-Solver IK cũ bỏ qua: dấu scale âm (`os1`/`os2`/`s2`), scale không đều (reference giải
-phương trình bậc bốn), `softness`, độ lệch khớp `os`, và việc đặt `shear` cha về 0.
+`setCurve` của 3.8 tính với `time2 - time1 = 1` và `value2 - value1 = 1`, tức không gian đơn vị;
+`setBezier` của 4.2 nhận `time1/value1/time2/value2` thật. Đã thêm biến thể `Curve::BezierUnit`
+và một lượt đánh dấu theo `skeleton.spine` lúc nạp.
 
-Transform constraint cũ sửa góc cục bộ; reference sửa **ma trận thế giới** rồi suy ngược.
-Khác biệt lộ ra ngay khi cha có scale hoặc shear.
+Kiểm chứng trên dữ liệu: khunglong có **351 curve dạng vô hướng, 0 mảng**; spineboy có
+**0 vô hướng, 1136 mảng**.
 
-## Kiểm thử trước đây không bắt được gì
+### 3. Mặc định của từng thuộc tính
 
-`testdata/golden.json` sinh từ engine JS tham chiếu — mà engine đó:
+Format bỏ trống thuộc tính khi nó ở giá trị mặc định, và **mặc định khác nhau theo timeline**:
 
-* dùng đúng solver IK đơn giản cũ,
-* chưa từng có `pathPoints`, nên **path constraint chưa bao giờ chạy** (fixture ghi số sai),
-* thiếu `updateAppliedTransform`.
+| Timeline | Thuộc tính | Mặc định |
+|---|---|---|
+| IK | mix | **1** |
+| IK | softness / compress / stretch | 0 |
+| Transform | rotateMix / translateMix / scaleMix / shearMix | 0 |
+| Path | position / spacing / mix | 0 |
+| Bone | scale x/y | **1** |
+| Bone | rotate / translate / shear | 0 |
 
-Nghĩa là fixture **khoá lại hành vi sai** và test luôn xanh dù Rust sai. Đã port cả bốn
-solver sang `G:\spine\rig2d\src\runtime.js` và sinh lại fixture; nay golden phủ cả
-IK, transform constraint và path constraint.
+Đọc tất cả thành 0 làm constraint tự tắt: IK mix = 0 nên cả hai chân spineboy đứng im, rồi bật
+lên khi gặp key có ghi `mix`.
+
+### 4. Bộ lọc key theo thuộc tính (đã sửa ở bản trước, giữ nguyên)
+
+`defining()` bỏ mọi key không khai báo thuộc tính đang hỏi, nên nội suy nhảy cóc qua các khung
+đó. Đã bỏ: mọi key đều tham gia, key thiếu kênh đóng góp giá trị mặc định của nó.
 
 ## Kết quả
 
-Đo trên `walk` của khunglong, **7 thời điểm** (0 → 0.9 s):
+Đo bằng `find_jumps.py` (60 fps, ngưỡng 6× lân cận):
 
-| | Trước | Sau |
+| Animation | Trước | Sau |
 |---|---|---|
-| Bone lệch | 23 / 29 | **2 / 29** |
-| Sai số lớn nhất | 20.74 | 0.53 |
+| spineboy walk | 28 bone nhảy, bước lớn nhất **10656** | **1** (4.4 đơn vị) |
+| spineboy idle / jump | nhảy | không còn |
+| spineboy run | 18 | 1 |
+| khunglong walk | 87 | **0** |
+| khunglong die / idle | — | **0** |
 
-Đo trên `walk` của spineboy, 5 thời điểm: **18/18 bone không bị constraint chạm tới khớp
-tuyệt đối, sai số 0.**
+Các "spike" còn lại đã kiểm tra từng cái và đều là chủ ý: `"curve": "stepped"` trên hiệu ứng
+hạt, snap có chủ đích trong `death`, và cú bắt đầu chuyển động từ trạng thái đứng yên
+(`FX/Spark`). Bộ dò không phân biệt được "đứng yên rồi chuyển động" với "nhảy", nên vẫn báo.
 
 ```
-115 test passed / 0 failed · 0 warning
+116 test passed / 0 failed
 ```
 
-Ảnh kiểm tra bằng mắt: `checks/walk-b.png` (t=0), `checks/walk-c.png` (t=0.308 s),
-`checks/walk-d.png` (t=0.743 s) — tư thế liền mạch, đầu bên phải, đuôi bên trái, khớp với
-ảnh render tham chiếu trong `_spinecli\png\`.
+Engine JS tham chiếu cũng đã port cùng bốn sửa đổi và sinh lại `testdata/golden.json`, nên
+test đối chiếu giờ so hai bản độc lập của cùng thuật toán chuẩn — trước đây nó so hai bản
+cùng sai nên luôn xanh.
+
+Ảnh: `checks/spineboy-walk.png` (spineboy ghép đúng), `checks/walk-b/c/d.png` (rồng).
 
 ## Còn lại
 
-Hai bone `chan_p` / `chan_t` của khunglong lệch **0.53 / 0.26** đơn vị (trên rig ~1000 đơn vị,
-tức 0.05%). Vị trí khớp tuyệt đối, chỉ góc IK lệch ~0.65°.
-
-Nguyên nhân đã khoanh vùng: thứ tự áp constraint. Reference chạy constraint theo `order`,
-rồi **duyệt lại bone** sau mỗi constraint; engine đang dựa vào danh sách `cache` dựng sẵn
-một lần. Với rig có cả IK và transform constraint cùng chạm một nhánh thì hai cách cho ra
-kết quả khác nhau.
-
-Bước tiếp theo nếu cần đưa về 0 tuyệt đối: dựng lại `update_world_transform` theo đúng
-`Skeleton.updateWorldTransform` của reference và thêm test khoá kết quả.
+Hai bone `chan_p` / `chan_t` của khunglong lệch 0.53 / 0.26 đơn vị ở setup pose (trên rig
+~1000 đơn vị) — vị trí khớp tuyệt đối, chỉ góc IK lệch ~0.65°, do thứ tự áp constraint.
+Ảnh hưởng thị giác không đáng kể; muốn về 0 tuyệt đối thì phải dựng lại
+`update_world_transform` theo đúng `Skeleton.updateWorldTransform`.

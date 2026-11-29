@@ -154,7 +154,7 @@ fn a_curve_writes_one_block_of_four_per_channel() {
     // two-channel timeline needs two blocks. Writing one block makes the second
     // channel read past the end, and the rig then "does not assemble" even though
     // every key and every value in the file is correct.
-    let bezier = Some(Curve::Bezier([0.25, 0.1, 0.75, 0.9]));
+    let bezier = Some(Curve::Bezier(vec![0.25, 0.1, 0.75, 0.9]));
     let one = serde_json::to_value(AngleKey { time: 0.0, angle: 1.0, curve: bezier.clone() }).unwrap();
     assert_eq!(one["curve"], serde_json::json!([0.25, 0.1, 0.75, 0.9]));
 

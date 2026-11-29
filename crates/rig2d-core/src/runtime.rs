@@ -1048,7 +1048,9 @@ impl<'a> Skeleton<'a> {
             return;
         }
         let bend_positive = c.live.bend_positive.or(data.bend_positive).unwrap_or(true);
-        let softness = clamp(c.live.softness.or(data.softness).unwrap_or(0.0), 0.0, 1.0);
+        // Not clamped: the editor authors softness in bone units (25.7 in spineboy's
+        // walk), and the solver scales it by the bone's own scale itself.
+        let softness = c.live.softness.or(data.softness).unwrap_or(0.0);
         let compress = c.live.compress.or(data.compress).unwrap_or(0.0) > 0.0;
         let stretch = c.live.stretch.or(data.stretch).unwrap_or(0.0) > 0.0;
         let uniform = data.uniform.unwrap_or(false);
@@ -1941,33 +1943,37 @@ impl<'a> Skeleton<'a> {
                 ConstraintKind::Path => &anim.path,
             };
             let Some(keys) = container.get(&c.name).and_then(|tl| tl.timeline.as_ref()) else { continue };
-            let apply = |prop: F64Prop, set: &mut Option<f64>| {
-                if let Some(v) = eval_f64(keys, prop, time) {
+            // Every timeline has its own default per property, and the format leaves
+            // a property out when it sits at that default: an IK key with no `mix`
+            // means mix 1, not mix 0. Reading them all as zero silently switched the
+            // constraint off.
+            let apply = |prop: F64Prop, default: f64, set: &mut Option<f64>| {
+                if let Some(v) = eval_f64_default(keys, prop, time, default) {
                     *set = Some(v);
                 }
             };
             let live = &mut self.constraints[c.seq].live;
             match c.kind {
                 ConstraintKind::Ik => {
-                    apply(F64Prop::Mix, &mut live.mix);
-                    apply(F64Prop::Softness, &mut live.softness);
-                    apply(F64Prop::Compress, &mut live.compress);
-                    apply(F64Prop::Stretch, &mut live.stretch);
+                    apply(F64Prop::Mix, 1.0, &mut live.mix);
+                    apply(F64Prop::Softness, 0.0, &mut live.softness);
+                    apply(F64Prop::Compress, 0.0, &mut live.compress);
+                    apply(F64Prop::Stretch, 0.0, &mut live.stretch);
                     if let Some(v) = eval_bool(keys, BoolProp::BendPositive, time) {
                         live.bend_positive = Some(v);
                     }
                 }
                 ConstraintKind::Transform => {
-                    apply(F64Prop::RotateMix, &mut live.rotate_mix);
-                    apply(F64Prop::TranslateMix, &mut live.translate_mix);
-                    apply(F64Prop::ScaleMix, &mut live.scale_mix);
-                    apply(F64Prop::ShearMix, &mut live.shear_mix);
+                    apply(F64Prop::RotateMix, 0.0, &mut live.rotate_mix);
+                    apply(F64Prop::TranslateMix, 0.0, &mut live.translate_mix);
+                    apply(F64Prop::ScaleMix, 0.0, &mut live.scale_mix);
+                    apply(F64Prop::ShearMix, 0.0, &mut live.shear_mix);
                 }
                 ConstraintKind::Path => {
-                    apply(F64Prop::Position, &mut live.position);
-                    apply(F64Prop::Spacing, &mut live.spacing);
-                    apply(F64Prop::RotateMix, &mut live.rotate_mix);
-                    apply(F64Prop::TranslateMix, &mut live.translate_mix);
+                    apply(F64Prop::Position, 0.0, &mut live.position);
+                    apply(F64Prop::Spacing, 0.0, &mut live.spacing);
+                    apply(F64Prop::RotateMix, 0.0, &mut live.rotate_mix);
+                    apply(F64Prop::TranslateMix, 0.0, &mut live.translate_mix);
                 }
             }
         }

@@ -622,6 +622,55 @@ where
     }))
 }
 
+
+/// Tag every 3.8 curve so the sampler reads it with the right convention.
+///
+/// 3.8 stored one run of four **normalised** handles per key and shared it across a
+/// timeline's channels (`CurveTimeline.setCurve` works with unit endpoints, which is
+/// why its forward-difference constants differ from 4.x). 4.x stores absolute
+/// coordinates, one run per channel. Both forms are four numbers, so the document
+/// version decides. Read a 3.8 curve the 4.x way and its handles land outside the
+/// segment: the value freezes and then snaps.
+fn mark_legacy_curves(root: &mut serde_json::Value) {
+    let major = root
+        .get("skeleton")
+        .and_then(|s| s.get("spine"))
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(4);
+    if major >= 4 {
+        return;
+    }
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
+            serde_json::Value::Object(map) => {
+                let quad = match map.get("curve") {
+                    // The flattened form: `curve` plus its `c2`/`c3`/`c4` siblings.
+                    Some(serde_json::Value::Number(n)) => {
+                        let c2 = map.get("c2").cloned().unwrap_or(serde_json::json!(0.0));
+                        let c3 = map.get("c3").cloned().unwrap_or(serde_json::json!(1.0));
+                        let c4 = map.get("c4").cloned().unwrap_or(serde_json::json!(1.0));
+                        Some(serde_json::json!([n, c2, c3, c4]))
+                    }
+                    Some(serde_json::Value::Array(a)) if a.len() == 4 => map.get("curve").cloned(),
+                    _ => None,
+                };
+                if let Some(q) = quad {
+                    map.insert("curve".to_string(), serde_json::json!({ "unit": q }));
+                    map.remove("c2");
+                    map.remove("c3");
+                    map.remove("c4");
+                }
+                map.values_mut().for_each(walk);
+            }
+            _ => {}
+        }
+    }
+    walk(root);
+}
+
 fn one() -> f64 {
     1.0
 }
@@ -967,6 +1016,7 @@ impl Project {
     pub fn from_json_str(text: &str) -> Result<Self, serde_json::Error> {
         let mut value: serde_json::Value = serde_json::from_str(text)?;
         upgrade_legacy_shapes(&mut value);
+        mark_legacy_curves(&mut value);
         serde_json::from_value(value)
     }
 

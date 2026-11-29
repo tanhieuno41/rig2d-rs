@@ -134,7 +134,7 @@ pub fn demo_rig() -> Project {
     add_animation(&mut p, "idle");
     add_animation(&mut p, "wave");
     add_animation(&mut p, "walk");
-    let bezier = Some(Curve::Bezier([0.4, 0.0, 0.6, 1.0]));
+    let bezier = Some(Curve::Bezier(vec![0.4, 0.0, 0.6, 1.0]));
     for (anim, frames) in [
         ("idle", vec![(0.0, 0.0), (1.0, 3.0), (2.0, 0.0)]),
         ("wave", vec![(0.0, 0.0), (0.5, 12.0), (1.0, -6.0), (1.5, 0.0)]),
@@ -356,7 +356,7 @@ pub fn curve_mode<K: CurveTarget>(keys: &mut [K], prop: &str, mode: CurveMode) -
                 let dt = t1 - t0;
                 let dv = v1 - v0;
                 if mode == CurveMode::Flat || dv.abs() < 1e-9 || dt <= 0.0 {
-                    Curve::Bezier([round_to(1.0 / 3.0, 4), 0.0, round_to(2.0 / 3.0, 4), 0.0])
+                    Curve::Bezier(vec![round_to(1.0 / 3.0, 4), 0.0, round_to(2.0 / 3.0, 4), 0.0])
                 } else {
                     let slope0 = match i.checked_sub(1).map(|p| points[p]) {
                         Some((tp, vp)) => (v1 - vp) / (t1 - tp),
@@ -366,7 +366,7 @@ pub fn curve_mode<K: CurveTarget>(keys: &mut [K], prop: &str, mode: CurveMode) -
                         Some((tn, vn)) => (vn - v0) / (tn - t0),
                         None => dv / dt,
                     };
-                    Curve::Bezier([
+                    Curve::Bezier(vec![
                         round_to(1.0 / 3.0, 4),
                         round_to(clamp((slope0 * dt) / (3.0 * dv), -4.0, 4.0), 4),
                         round_to(2.0 / 3.0, 4),
@@ -1520,14 +1520,14 @@ mod tests {
             AngleKey { time: 2.0, angle: 30.0, curve: None },
         ];
         assert_eq!(curve_mode(&mut keys, "angle", CurveMode::Flat), 2);
-        assert_eq!(keys[0].curve, Some(Curve::Bezier([0.3333, 0.0, 0.6667, 0.0])));
+        assert_eq!(keys[0].curve, Some(Curve::Bezier(vec![0.3333, 0.0, 0.6667, 0.0])));
         assert_eq!(curve_mode(&mut keys, "angle", CurveMode::Stepped), 2);
         assert_eq!(keys[0].curve, Some(Curve::Stepped));
         assert_eq!(curve_mode(&mut keys, "angle", CurveMode::Linear), 2);
         assert_eq!(keys[0].curve, None);
 
         assert_eq!(curve_mode(&mut keys, "angle", CurveMode::Auto), 2);
-        let Some(Curve::Bezier(auto)) = keys[0].curve else { panic!("auto curve: {:?}", keys[0].curve) };
+        let Some(Curve::Bezier(auto)) = keys[0].curve.clone() else { panic!("auto curve: {:?}", keys[0].curve) };
         assert!((auto[0] - 0.3333).abs() < 1e-4 && (auto[2] - 0.6667).abs() < 1e-4);
         assert!(auto[1] > 0.0 && auto[3] > 0.0, "eases out then in: {auto:?}");
         assert!(auto[1] <= 4.0 && auto[3] <= 4.0);

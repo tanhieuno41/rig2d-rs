@@ -8,8 +8,46 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum Curve {
     Stepped,
     Linear,
-    /// Cubic bezier control points `[x1, y1, x2, y2]`, both axes normalised to 0..=1.
-    Bezier([f64; 4]),
+    /// 3.8 wrote one run of four **normalised** handles shared by every channel
+    /// (`setCurve` works with unit endpoints). 4.x writes absolute coordinates, one
+    /// run per channel. Mixing the two conventions is why a 3.8 rig animated
+    /// smoothly in the old build and jumped in the new one, and vice versa.
+    BezierUnit(Vec<f64>),
+    /// Cubic bezier control points, both axes normalised to 0..=1.
+    ///
+    /// A multi-channel timeline stores one run of four *per channel*
+    /// (`readCurve` indexes `curve.get(value << 2)`), so a `translate` key holds
+    /// eight numbers. Keeping only the first four silently gave the `y` channel the
+    /// `x` channel's easing.
+    Bezier(Vec<f64>),
+}
+
+impl Curve {
+    /// Control points of one channel, or `None` when this curve has no such channel.
+    pub fn channel(&self, ch: usize) -> Option<[f64; 4]> {
+        match self {
+            Curve::BezierUnit(c) => {
+                if c.len() >= 4 {
+                    Some([c[0], c[1], c[2], c[3]])
+                } else {
+                    None
+                }
+            }
+            Curve::Bezier(c) => {
+                let o = ch * 4;
+                if c.len() >= o + 4 {
+                    Some([c[o], c[o + 1], c[o + 2], c[o + 3]])
+                } else if c.len() >= 4 {
+                    // Shorter than the timeline's channel count: the writer shared one
+                    // run across every channel.
+                    Some([c[0], c[1], c[2], c[3]])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Serialize for Curve {
@@ -20,6 +58,7 @@ impl Serialize for Curve {
         match self {
             Curve::Stepped => s.serialize_str("stepped"),
             Curve::Linear => s.serialize_str("linear"),
+            Curve::BezierUnit(c) => c.serialize(s),
             Curve::Bezier(c) => c.serialize(s),
         }
     }
@@ -41,10 +80,15 @@ fn se_curve_channels<S: Serializer, const CHANNELS: usize>(
         None => s.serialize_none(),
         Some(Curve::Stepped) => s.serialize_str("stepped"),
         Some(Curve::Linear) => s.serialize_str("linear"),
+        // A 3.8 curve is one shared run, written back the way 3.8 wrote it.
+        Some(Curve::BezierUnit(c)) => c.serialize(s),
         Some(Curve::Bezier(c)) => {
             let mut out = Vec::with_capacity(CHANNELS * 4);
-            for _ in 0..CHANNELS {
-                out.extend_from_slice(c);
+            for ch in 0..CHANNELS {
+                match Curve::Bezier(c.clone()).channel(ch) {
+                    Some(q) => out.extend_from_slice(&q),
+                    None => out.extend_from_slice(&[c[0], c[1], c[2], c[3]]),
+                }
             }
             out.serialize(s)
         }
@@ -71,52 +115,137 @@ impl<'de> Deserialize<'de> for Curve {
             Name(String),
             Bezier(Vec<f64>),
         }
-        Ok(match Raw::deserialize(d)? {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Marked {
+            Unit { unit: Vec<f64> },
+        }
+        let raw = serde_json::Value::deserialize(d)?;
+        if let Ok(m @ Marked::Unit { .. }) = Marked::deserialize(raw.clone()) {
+            let Marked::Unit { unit } = m;
+            return Ok(Curve::BezierUnit(unit));
+        }
+        Ok(match Raw::deserialize(raw).map_err(|e| serde::de::Error::custom(e.to_string()))? {
             Raw::Name(n) if n == "stepped" => Curve::Stepped,
             Raw::Name(_) => Curve::Linear,
-            Raw::Bezier(c) if c.len() >= 4 => Curve::Bezier([c[0], c[1], c[2], c[3]]),
+            Raw::Bezier(c) if c.len() >= 4 => Curve::Bezier(c),
             // A three-point curve is what an older exporter wrote when the second
             // control point sat on the end key; the missing pair is its mirror.
-            Raw::Bezier(c) if c.len() == 3 => Curve::Bezier([c[0], c[1], 1.0, c[2]]),
+            Raw::Bezier(c) if c.len() == 3 => Curve::Bezier(vec![c[0], c[1], 1.0, c[2]]),
             Raw::Bezier(_) => Curve::Linear,
         })
     }
 }
 
-/// Easing factor of one segment: stepped holds, bezier solves, otherwise linear.
-pub fn segment_factor(curve: Option<&Curve>, pct: f64) -> f64 {
-    match curve {
-        Some(Curve::Stepped) => 0.0,
-        Some(Curve::Bezier(c)) => bezier_y(c, pct),
-        _ => pct,
+/// Evaluate a cubic bezier whose control points live in **time/value space**.
+///
+/// The file stores `[cx1, cy1, cx2, cy2]` as absolute coordinates, not the
+/// normalised 0..1 handles a CSS-style easing would use: a rotate key from -32.82°
+/// to -70.59° carries `cy1 = -42.69`. The reference (`CurveTimeline.setBezier`)
+/// flattens the curve into nine samples by forward differencing, then
+/// (`getBezierValue`) reads them back with plain linear interpolation — which is
+/// what a player actually shows. Reproducing that here keeps the editor and the
+/// game in step; solving the cubic analytically instead drifts far from it when the
+/// handles are steep, and a steep handle is exactly what a hand-tuned ease-out has.
+pub fn bezier_value(q: [f64; 4], time1: f64, value1: f64, time2: f64, value2: f64, time: f64) -> f64 {
+    let [cx1, cy1, cx2, cy2] = q;
+    let tmpx = (time1 - cx1 * 2.0 + cx2) * 0.03;
+    let tmpy = (value1 - cy1 * 2.0 + cy2) * 0.03;
+    let dddx = ((cx1 - cx2) * 3.0 - time1 + time2) * 0.006;
+    let dddy = ((cy1 - cy2) * 3.0 - value1 + value2) * 0.006;
+    let mut ddx = tmpx * 2.0 + dddx;
+    let mut ddy = tmpy * 2.0 + dddy;
+    let mut dx = (cx1 - time1) * 0.3 + tmpx + dddx * 0.16666667;
+    let mut dy = (cy1 - value1) * 0.3 + tmpy + dddy * 0.16666667;
+    let mut x = time1 + dx;
+    let mut y = value1 + dy;
+
+    let mut sx = [0.0f64; 9];
+    let mut sy = [0.0f64; 9];
+    for i in 0..9 {
+        sx[i] = x;
+        sy[i] = y;
+        dx += ddx;
+        dy += ddy;
+        ddx += dddx;
+        ddy += dddy;
+        x += dx;
+        y += dy;
+    }
+
+    let along = |x0: f64, y0: f64, x1: f64, y1: f64| -> f64 {
+        let span = x1 - x0;
+        if span.abs() < 1e-12 {
+            y1
+        } else {
+            y0 + (time - x0) / span * (y1 - y0)
+        }
+    };
+
+    if sx[0] > time {
+        return along(time1, value1, sx[0], sy[0]);
+    }
+    for i in 1..9 {
+        if sx[i] >= time {
+            return along(sx[i - 1], sy[i - 1], sx[i], sy[i]);
+        }
+    }
+    along(sx[8], sy[8], time2, value2)
+}
+
+/// Value of one channel of the segment between keys `a` and `b`.
+pub fn segment_value<K: F64Props>(
+    keys: &[K],
+    a: usize,
+    b: usize,
+    time: f64,
+    prop: F64Prop,
+    default: f64,
+) -> f64 {
+    let t0 = keys[a].time();
+    let t1 = keys[b].time();
+    let v0 = keys[a].prop(prop).unwrap_or(default);
+    let v1 = keys[b].prop(prop).unwrap_or(default);
+    match keys[a].curve() {
+        Some(Curve::Stepped) => v0,
+        Some(c @ Curve::BezierUnit(_)) => match c.channel(0) {
+            Some(q) => {
+                let f = bezier_value(q, 0.0, 0.0, 1.0, 1.0, linear_pct(t0, t1, time));
+                v0 + (v1 - v0) * f
+            }
+            None => v0 + (v1 - v0) * linear_pct(t0, t1, time),
+        },
+        Some(c @ Curve::Bezier(_)) => match c.channel(prop.channel()) {
+            Some(q) => bezier_value(q, t0, v0, t1, v1, time),
+            None => v0 + (v1 - v0) * linear_pct(t0, t1, time),
+        },
+        _ => v0 + (v1 - v0) * linear_pct(t0, t1, time),
     }
 }
 
-/// Solve a cubic bezier for `y` at a given `x` (Newton, clamped).
-pub fn bezier_y(c: &[f64; 4], t: f64) -> f64 {
-    let [x1, y1, x2, y2] = *c;
-    let cx = 3.0 * x1;
-    let bx = 3.0 * (x2 - x1) - cx;
-    let ax = 1.0 - cx - bx;
-    let cy = 3.0 * y1;
-    let by = 3.0 * (y2 - y1) - cy;
-    let ay = 1.0 - cy - by;
-    let fx = |u: f64| ((ax * u + bx) * u + cx) * u;
-    let fy = |u: f64| ((ay * u + by) * u + cy) * u;
-    let dfx = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
-    let mut u = t;
-    for _ in 0..8 {
-        let d = fx(u) - t;
-        if d.abs() < 1e-6 {
-            break;
-        }
-        let s = dfx(u);
-        if s.abs() < 1e-6 {
-            break;
-        }
-        u = (u - d / s).clamp(0.0, 1.0);
+fn linear_pct(t0: f64, t1: f64, time: f64) -> f64 {
+    let span = t1 - t0;
+    if span == 0.0 {
+        0.0
+    } else {
+        (time - t0) / span
     }
-    fy(u)
+}
+
+/// Kept for the graph view, which draws normalised easing.
+pub fn segment_factor(curve: Option<&Curve>, channel: usize, pct: f64) -> f64 {
+    match curve {
+        Some(Curve::Stepped) => 0.0,
+        Some(c @ Curve::BezierUnit(_)) => match c.channel(0) {
+            Some(q) => bezier_value(q, 0.0, 0.0, 1.0, 1.0, pct),
+            None => pct,
+        },
+        Some(c @ Curve::Bezier(_)) => match c.channel(channel) {
+            Some(q) => bezier_value(q, 0.0, 0.0, 1.0, 1.0, pct),
+            None => pct,
+        },
+        _ => pct,
+    }
 }
 
 /// Anything with a time and an optional interpolation curve.
@@ -133,7 +262,8 @@ pub trait Keyframe {
 /// Store a curve the way the format does: linear is the absence of a curve.
 pub fn set_curve<K: Keyframe>(key: &mut K, curve: Option<&Curve>) {
     let Some(curve) = curve else { return };
-    let linear = matches!(curve, Curve::Linear) || matches!(curve, Curve::Bezier(b) if b == &[0.0, 0.0, 1.0, 1.0]);
+    let linear = matches!(curve, Curve::Linear)
+        || matches!(curve, Curve::Bezier(_) if curve.channel(0) == Some([0.0, 0.0, 1.0, 1.0]));
     if let Some(slot) = key.curve_mut() {
         *slot = if linear { None } else { Some(curve.clone()) };
     }
@@ -413,6 +543,20 @@ impl DeformKey {
 /// Indices of the keys that actually define `prop`. Well-formed files key every
 /// property on every key, in which case this is simply every key; partial keys
 /// interpolate between the keys that do define it instead of producing garbage.
+impl F64Prop {
+    /// Which channel of the timeline's curve this property reads.
+    ///
+    /// Bone timelines are the multi-channel case: `translate`, `scale` and `shear`
+    /// carry one curve run for `x` and another for `y`. Constraint timelines store a
+    /// single curve per key, so every property reads channel 0.
+    pub fn channel(self) -> usize {
+        match self {
+            F64Prop::Y => 1,
+            _ => 0,
+        }
+    }
+}
+
 /// Every key in the timeline.
 ///
 /// A key that omits a channel does not skip that channel: the format means the
@@ -423,7 +567,24 @@ fn defining<K: F64Props>(keys: &[K], _prop: F64Prop) -> Vec<usize> {
     (0..keys.len()).collect()
 }
 
-fn segment<K: Keyframe>(keys: &[K], idx: &[usize], time: f64) -> Option<(usize, usize, f64)> {
+/// Index pair of the keys that bracket 	ime, without any easing applied.
+fn segment_idx<K: Keyframe>(idx: &[usize], keys: &[K], time: f64) -> Option<(usize, usize)> {
+    if idx.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, idx.len() - 1);
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2;
+        if keys[idx[m]].time() <= time {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    Some((idx[lo], idx[hi]))
+}
+
+fn segment<K: Keyframe>(keys: &[K], idx: &[usize], time: f64, channel: usize) -> Option<(usize, usize, f64)> {
     if idx.is_empty() {
         return None;
     }
@@ -439,7 +600,7 @@ fn segment<K: Keyframe>(keys: &[K], idx: &[usize], time: f64) -> Option<(usize, 
     let (a, b) = (idx[lo], idx[hi]);
     let span = keys[b].time() - keys[a].time();
     let pct = if span == 0.0 { 0.0 } else { (time - keys[a].time()) / span };
-    Some((a, b, segment_factor(keys[a].curve(), pct)))
+    Some((a, b, segment_factor(keys[a].curve(), channel, pct)))
 }
 
 /// Sample one numeric property. Mirrors the reference engine: before the first key
@@ -465,10 +626,8 @@ pub fn eval_f64_default<K: F64Props>(keys: &[K], prop: F64Prop, time: f64, defau
     if time >= last.time() {
         return Some(last.prop(prop).unwrap_or(default));
     }
-    let (a, b, f) = segment(keys, &idx, time)?;
-    let va = keys[a].prop(prop).unwrap_or(default);
-    let vb = keys[b].prop(prop).unwrap_or(default);
-    Some(va + (vb - va) * f)
+    let (a, b) = segment_idx(&idx, keys, time)?;
+    Some(segment_value(keys, a, b, time, prop, default))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,7 +661,7 @@ pub fn eval_bool<K: F64Props + BoolProps>(keys: &[K], prop: BoolProp, time: f64)
     if time >= last.time() {
         return last.bool_prop(prop);
     }
-    let (a, b, f) = segment(keys, &idx, time)?;
+    let (a, b, f) = segment(keys, &idx, time, 0)?;
     if f >= 1.0 {
         keys[b].bool_prop(prop)
     } else {
@@ -524,7 +683,7 @@ pub fn eval_name(keys: &[NameKey], time: f64) -> Option<Option<String>> {
         return Some(last.name.clone());
     }
     let idx: Vec<usize> = (0..keys.len()).collect();
-    let (a, b, f) = segment(keys, &idx, time)?;
+    let (a, b, f) = segment(keys, &idx, time, 0)?;
     if f >= 1.0 {
         Some(keys[b].name.clone())
     } else {
@@ -534,15 +693,22 @@ pub fn eval_name(keys: &[NameKey], time: f64) -> Option<Option<String>> {
 
 /// Sample a colour timeline with per-channel interpolation (what Spine renders).
 pub fn eval_color(keys: &[ColorKey], time: f64) -> Option<[f64; 4]> {
-    sample_color(keys, time, |k| k.color.as_deref())
+    sample_color(keys, time, 0, |k| k.color.as_deref())
 }
 
 /// Sample one shade of a two-colour timeline (`false` picks the dark shade).
 pub fn eval_two_color(keys: &[TwoColorKey], dark: bool, time: f64) -> Option<[f64; 4]> {
-    sample_color(keys, time, move |k| if dark { k.dark.as_deref() } else { k.light.as_deref() })
+    // A two-colour key lays out the light shade's four runs first, then the dark's.
+    let base = if dark { 4 } else { 0 };
+    sample_color(keys, time, base, move |k| if dark { k.dark.as_deref() } else { k.light.as_deref() })
 }
 
-fn sample_color<K: Keyframe>(keys: &[K], time: f64, pick: impl Fn(&K) -> Option<&str>) -> Option<[f64; 4]> {
+fn sample_color<K: Keyframe>(
+    keys: &[K],
+    time: f64,
+    base_channel: usize,
+    pick: impl Fn(&K) -> Option<&str>,
+) -> Option<[f64; 4]> {
     let parse = |k: &K| crate::color::parse_color(pick(k));
     if keys.is_empty() {
         return None;
@@ -556,8 +722,23 @@ fn sample_color<K: Keyframe>(keys: &[K], time: f64, pick: impl Fn(&K) -> Option<
         return Some(parse(last));
     }
     let idx: Vec<usize> = (0..keys.len()).collect();
-    let (a, b, f) = segment(keys, &idx, time)?;
-    Some(crate::color::lerp_color(parse(&keys[a]), parse(&keys[b]), f))
+    let (a, b, _) = segment(keys, &idx, time, 0)?;
+    let ca = parse(&keys[a]);
+    let cb = parse(&keys[b]);
+    let mut out = [0.0f64; 4];
+    for ch in 0..4 {
+        let f = segment_factor(keys[a].curve(), base_channel + ch, {
+            // Recompute the segment's `pct` for this channel's own easing.
+            let span = keys[b].time() - keys[a].time();
+            if span == 0.0 {
+                0.0
+            } else {
+                (time - keys[a].time()) / span
+            }
+        });
+        out[ch] = ca[ch] + (cb[ch] - ca[ch]) * f;
+    }
+    Some(out)
 }
 
 /// Longest key time, i.e. the animation duration the file implies.
@@ -629,7 +810,7 @@ pub fn eval_deform(keys: &[DeformKey], preferred: DeformProp, time: f64) -> Opti
     if time >= last.time() {
         return last.prop(prop).cloned();
     }
-    let (a, b, f) = segment(keys, &idx, time)?;
+    let (a, b, f) = segment(keys, &idx, time, 0)?;
     let va = keys[a].prop(prop)?;
     let vb = keys[b].prop(prop)?;
     if va.len() != vb.len() {
@@ -665,15 +846,31 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_bezier_is_the_linear_midpoint() {
+    fn bezier_handles_live_in_time_value_space() {
+        // A real spineboy key: rotate -32.82 to -70.59 over 0.1 s, handles
+        // [0.035, -42.69, 0.057, -70.49]. The handle values are degrees, not 0..1
+        // fractions, which is the whole point.
+        let q = [0.035, -42.69, 0.057, -70.49];
+        let at = |t: f64| bezier_value(q, 0.0, -32.82, 0.1, -70.59, t);
+        assert!((at(0.0) + 32.82).abs() < 1e-6, "start {}", at(0.0));
+        assert!((at(0.1) + 70.59).abs() < 1e-4, "end {}", at(0.1));
+        // Monotone and inside the key range: this curve is an ease, not an overshoot.
+        let mut prev = at(0.0);
+        for i in 1..=20 {
+            let v = at(i as f64 / 200.0);
+            assert!(v <= prev + 1e-6, "not monotone at {i}: {v} after {prev}");
+            assert!((-70.59..=-32.82).contains(&v));
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn a_curve_without_handles_is_linear() {
         let keys = vec![
-            AngleKey { time: 0.0, angle: 0.0, curve: Some(Curve::Bezier([0.25, 0.0, 0.75, 1.0])) },
+            AngleKey { time: 0.0, angle: 0.0, curve: None },
             AngleKey { time: 1.0, angle: 90.0, curve: None },
         ];
-        let mid = eval_f64(&keys, F64Prop::Angle, 0.5).unwrap();
-        assert!((mid - 45.0).abs() < 1e-6, "mid {mid}");
-        assert!(bezier_y(&[0.25, 0.0, 0.75, 1.0], 0.0).abs() < 1e-9);
-        assert!((bezier_y(&[0.25, 0.0, 0.75, 1.0], 1.0) - 1.0).abs() < 1e-9);
+        assert!((eval_f64(&keys, F64Prop::Angle, 0.5).unwrap() - 45.0).abs() < 1e-9);
     }
 
     #[test]
@@ -689,13 +886,13 @@ mod tests {
     #[test]
     fn curve_serialisation_matches_the_format() {
         assert_eq!(serde_json::to_string(&Curve::Stepped).unwrap(), "\"stepped\"");
-        assert_eq!(serde_json::to_string(&Curve::Bezier([0.25, 0.0, 0.75, 1.0])).unwrap(), "[0.25,0.0,0.75,1.0]");
+        assert_eq!(serde_json::to_string(&Curve::Bezier(vec![0.25, 0.0, 0.75, 1.0])).unwrap(), "[0.25,0.0,0.75,1.0]");
         let parsed: Curve = serde_json::from_str("\"linear\"").unwrap();
         assert_eq!(parsed, Curve::Linear);
         let keys: Vec<AngleKey> =
             serde_json::from_str(r#"[{"time":0,"angle":0},{"time":1,"angle":90,"curve":[0.25,0,0.75,1]}]"#).unwrap();
         assert_eq!(keys.len(), 2);
-        assert_eq!(keys[1].curve, Some(Curve::Bezier([0.25, 0.0, 0.75, 1.0])));
+        assert_eq!(keys[1].curve, Some(Curve::Bezier(vec![0.25, 0.0, 0.75, 1.0])));
     }
 
     #[test]

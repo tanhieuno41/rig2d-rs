@@ -445,7 +445,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                 }
-                Ok(Some(Curve::Bezier(first)))
+                Ok(Some(Curve::Bezier(first.to_vec())))
             }
             CURVE_LINEAR => Ok(None),
             other => Err(format!("skel: unknown curve type {other} at byte {}", self.offset)),
@@ -1226,7 +1226,7 @@ fn read_animation(
                         }
                     }
                 }
-                curves.push(Some(Curve::Bezier(first)));
+                curves.push(Some(Curve::Bezier(first.to_vec())));
             } else {
                 curves.push(None);
             }
@@ -2486,8 +2486,8 @@ fn write_animation(w: &mut Writer, project: &Project, animation: &Animation) -> 
             w.byte(flags);
             if let Some(Curve::Bezier(c)) = curve {
                 for _ in 0..2 {
-                    for v in c {
-                        w.f32(v);
+                    for v in c.iter().take(4) {
+                        w.f32(*v);
                     }
                 }
             }

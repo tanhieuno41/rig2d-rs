@@ -2571,6 +2571,12 @@ impl App {
         let Some(anim) = self.project.animations.get(&self.animation) else { return };
         let Some(channel) = keys::animation_channels(anim).into_iter().find(|c| c.label == label) else { return };
         let prop = channel.props.get(self.graph_prop).copied().unwrap_or("angle").to_string();
+        // 	ranslate/scale/shear give x and y their own curve run, so the
+        // plotted easing has to read the same one the engine does.
+        let channel_index = match prop.as_str() {
+            "y" => 1usize,
+            _ => 0,
+        };
         let count = channel.keys.len();
         let values: Vec<(f64, f64, Option<rig2d_core::curve::Curve>)> = (0..count)
             .map(|i| (channel.keys.time_at(i), channel.keys.value_at(i, &prop).unwrap_or(0.0), channel.keys.curve_at(i).cloned()))
@@ -2597,7 +2603,7 @@ impl App {
             let mut points = Vec::new();
             for k in 0..=24 {
                 let pct = k as f64 / 24.0;
-                let factor = rig2d_core::curve::segment_factor(curve.as_ref(), pct);
+                let factor = rig2d_core::curve::segment_factor(curve.as_ref(), channel_index, pct);
                 let t = t0 + (t1 - t0) * pct;
                 let v = v0 + (v1 - v0) * factor;
                 points.push(Pos2::new(x_of(t), y_of(v)));
@@ -2624,8 +2630,12 @@ impl App {
                 let (t0, v0, curve) = values[index].clone();
                 let (t1, v1, _) = values[index + 1].clone();
                 if (t1 - t0).abs() > 1e-9 && (v1 - v0).abs() > 1e-9 {
-                    let control = match curve {
-                        Some(rig2d_core::curve::Curve::Bezier(c)) => c,
+                    // Only this channel's control points are shown and dragged; the
+                    // other channel keeps its own run.
+                    let control = match &curve {
+                        Some(c @ rig2d_core::curve::Curve::Bezier(_)) => {
+                            c.channel(channel_index).unwrap_or([1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0])
+                        }
                         _ => [1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
                     };
                     let points = [
@@ -2662,8 +2672,17 @@ impl App {
                 updated[which * 2] = ops::round_to(nx, 4);
                 updated[which * 2 + 1] = ops::round_to(ny.clamp(-4.0, 4.0), 4);
                 let label = label.clone();
+                // Write the edited handles back into this channel's slot only.
+                let mut full = match values.get(index).and_then(|v| v.2.as_ref()) {
+                    Some(rig2d_core::curve::Curve::Bezier(c)) => c.clone(),
+                    _ => vec![1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0, 1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
+                };
+                while full.len() < channel_index * 4 + 4 {
+                    full.extend_from_slice(&full[0..4].to_vec());
+                }
+                full[channel_index * 4..channel_index * 4 + 4].copy_from_slice(&updated);
                 let _ = self.with_channel_keys(&label, |keys| {
-                    keys.set_curve_at(index, Some(rig2d_core::curve::Curve::Bezier(updated)))
+                    keys.set_curve_at(index, Some(rig2d_core::curve::Curve::Bezier(full)))
                 });
                 self.status = format!("handle {which} → {:?}", ops::round_to(nx, 3));
                 self.refresh();

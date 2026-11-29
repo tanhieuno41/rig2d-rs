@@ -641,8 +641,8 @@ mod tests {
         let mut p = Project::new("t");
         p.animations.insert("a".into(), Animation::default());
         key_bone_rotate(&mut p, "a", "b", 0.0, 0.0, Some(&Curve::Linear));
-        key_bone_rotate(&mut p, "a", "b", 1.0, 90.0, Some(&Curve::Bezier([0.25, 0.0, 0.75, 1.0])));
-        key_bone_rotate(&mut p, "a", "b", 1.0, 90.0, Some(&Curve::Bezier([0.0, 0.0, 1.0, 1.0])));
+        key_bone_rotate(&mut p, "a", "b", 1.0, 90.0, Some(&Curve::Bezier(vec![0.25, 0.0, 0.75, 1.0])));
+        key_bone_rotate(&mut p, "a", "b", 1.0, 90.0, Some(&Curve::Bezier(vec![0.0, 0.0, 1.0, 1.0])));
         let keys = p.animations["a"].bones["b"].rotate.as_ref().unwrap();
         assert!(keys[0].curve.is_none());
         assert!(keys[1].curve.is_none(), "identity bezier counts as linear");
@@ -677,11 +677,11 @@ mod tests {
         key_bone_rotate(&mut p, "a", "b", 2.0, 20.0, None);
         let anim = p.animations.get_mut("a").unwrap();
         let mut keys = channel_keys_mut(anim, "bones", "rotate", "b", None).unwrap();
-        assert!(keys.set_curve_at(1, Some(Curve::Bezier([0.2, 0.1, 0.8, 0.9]))));
+        assert!(keys.set_curve_at(1, Some(Curve::Bezier(vec![0.2, 0.1, 0.8, 0.9]))));
         assert!(!keys.set_curve_at(9, Some(Curve::Stepped)), "out of range changes nothing");
         let stored = p.animations["a"].bones["b"].rotate.as_ref().unwrap();
         assert_eq!(stored[0].curve, None);
-        assert_eq!(stored[1].curve, Some(Curve::Bezier([0.2, 0.1, 0.8, 0.9])));
+        assert_eq!(stored[1].curve, Some(Curve::Bezier(vec![0.2, 0.1, 0.8, 0.9])));
         assert_eq!(stored[2].curve, None);
     }
 

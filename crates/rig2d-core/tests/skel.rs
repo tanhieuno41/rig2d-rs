@@ -574,7 +574,7 @@ fn rich_rig() -> Project {
         BoneTimelines {
             rotate: Some(vec![
                 AngleKey { time: 0.0, angle: 0.0, curve: None },
-                AngleKey { time: 0.25, angle: 15.0, curve: Some(Curve::Bezier([0.25, 0.1, 0.25, 1.0])) },
+                AngleKey { time: 0.25, angle: 15.0, curve: Some(Curve::Bezier(vec![0.25, 0.1, 0.25, 1.0])) },
                 AngleKey { time: 0.5, angle: -5.0, curve: Some(Curve::Stepped) },
                 AngleKey { time: 0.75, angle: 30.0, curve: None },
             ]),
@@ -583,7 +583,7 @@ fn rich_rig() -> Project {
                 XYKey { time: 0.5, x: 10.0, y: -20.0, curve: None },
             ]),
             scale: Some(vec![
-                XYKey { time: 0.0, x: 1.0, y: 1.0, curve: Some(Curve::Bezier([0.1, 0.2, 0.8, 0.9])) },
+                XYKey { time: 0.0, x: 1.0, y: 1.0, curve: Some(Curve::Bezier(vec![0.1, 0.2, 0.8, 0.9])) },
                 XYKey { time: 0.5, x: 1.5, y: 0.5, curve: None },
             ]),
             shear: Some(vec![
@@ -596,7 +596,7 @@ fn rich_rig() -> Project {
         "glow".into(),
         SlotTimelines {
             color: Some(vec![
-                ColorKey { time: 0.0, color: Some("ffffff80".into()), curve: Some(Curve::Bezier([0.4, 0.0, 0.6, 1.0])) },
+                ColorKey { time: 0.0, color: Some("ffffff80".into()), curve: Some(Curve::Bezier(vec![0.4, 0.0, 0.6, 1.0])) },
                 ColorKey { time: 0.4, color: Some("ff000040".into()), curve: None },
             ]),
             light: Some(vec![
@@ -632,7 +632,7 @@ fn rich_rig() -> Project {
                     bend_positive: Some(false),
                     compress: Some(1.0),
                     stretch: Some(1.0),
-                    curve: Some(Curve::Bezier([0.3, 0.7, 0.6, 0.9])),
+                    curve: Some(Curve::Bezier(vec![0.3, 0.7, 0.6, 0.9])),
                     ..Default::default()
                 },
                 ConstraintKey { time: 1.0, mix: Some(0.0), softness: Some(4.0), bend_positive: Some(true), compress: Some(0.0), stretch: Some(0.0), curve: None, ..Default::default() },
@@ -670,7 +670,7 @@ fn rich_rig() -> Project {
         "trail-path".into(),
         ConstraintTimelines {
             timeline: Some(vec![
-                ConstraintKey { time: 0.0, position: Some(0.0), curve: Some(Curve::Bezier([0.2, 0.0, 0.8, 1.0])), ..Default::default() },
+                ConstraintKey { time: 0.0, position: Some(0.0), curve: Some(Curve::Bezier(vec![0.2, 0.0, 0.8, 1.0])), ..Default::default() },
                 ConstraintKey { time: 0.5, position: Some(0.75), ..Default::default() },
             ]),
         },
@@ -701,7 +701,7 @@ fn rich_rig() -> Project {
             (
                 "body-mesh-weighted".to_string(),
                 vec![
-                    DeformKey { time: 0.0, offset: Some(vec![0.5, 0.0, 1.0, 2.0, 3.0, 0.25]), vertices: None, curve: Some(Curve::Bezier([0.5, 0.0, 0.5, 1.0])) },
+                    DeformKey { time: 0.0, offset: Some(vec![0.5, 0.0, 1.0, 2.0, 3.0, 0.25]), vertices: None, curve: Some(Curve::Bezier(vec![0.5, 0.0, 0.5, 1.0])) },
                     DeformKey { time: 0.5, offset: Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), vertices: None, curve: None },
                 ],
             ),
@@ -1038,7 +1038,7 @@ fn trailing_curve_is_not_representable() {
     p.skins = vec![Skin { name: "default".into(), ..Default::default() }];
     let keys = vec![
         AngleKey { time: 0.0, angle: 0.0, curve: Some(Curve::Stepped) },
-        AngleKey { time: 1.0, angle: 45.0, curve: Some(Curve::Bezier([0.1, 0.1, 0.9, 0.9])) },
+        AngleKey { time: 1.0, angle: 45.0, curve: Some(Curve::Bezier(vec![0.1, 0.1, 0.9, 0.9])) },
     ];
     let mut anim = Animation::default();
     anim.bones.insert("root".into(), BoneTimelines { rotate: Some(keys), ..Default::default() });
