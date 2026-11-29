@@ -1,4 +1,4 @@
-﻿# rig2d
+# rig2d
 
 A native desktop **2D skeletal animation editor** in Rust, built to work on the
 files the Spine editor exchanges with its runtimes: `.json` skeletons, binary
@@ -130,6 +130,7 @@ docs/               the Spine UI specification this port was built against
 checks/             screenshot and click harnesses used to verify the window by eye
 tools/golden.mjs    regenerates the differential fixture
 testdata/golden.json  expected values the Rust engine must reproduce
+reference/          the JavaScript editor this port was measured against (fixture only)
 ```
 
 ## Verification

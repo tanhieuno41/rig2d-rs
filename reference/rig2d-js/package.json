@@ -1,0 +1,11 @@
+{
+  "name": "rig2d",
+  "version": "0.1.0",
+  "description": "Open-source 2D skeletal animation editor (bones, slots, mesh weights, skins, IK/transform/path constraints, timeline keying) with Spine-JSON-compatible import/export.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/core.test.js && node test/ui.test.js",
+    "start": "node tools/serve.js"
+  }
+}

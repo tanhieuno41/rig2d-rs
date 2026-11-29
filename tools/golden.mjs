@@ -10,9 +10,9 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { newProject, addBone, addSlot, addAnimation, keyBone, keyDeform, keySlotAttachment, keySlotColor, keyDrawOrder, keyEvent, keyConstraint, skinAttachments, setAttachment } from "../../rig2d/src/model.js";
-import { Skeleton } from "../../rig2d/src/runtime.js";
-import { exportSkeletonJSON } from "../../rig2d/src/io.js";
+import { newProject, addBone, addSlot, addAnimation, keyBone, keyDeform, keySlotAttachment, keySlotColor, keyDrawOrder, keyEvent, keyConstraint, skinAttachments, setAttachment } from "../reference/rig2d-js/src/model.js";
+import { Skeleton } from "../reference/rig2d-js/src/runtime.js";
+import { exportSkeletonJSON } from "../reference/rig2d-js/src/io.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rig2d — open-source 2D skeletal animation editor</title>
+<style>
+  :root {
+    --bg: #1b1d1f; --panel: #232629; --panel2: #2a2d31; --line: #34383c;
+    --fg: #dfe3e6; --dim: #8b9298; --accent: #7fd4ff; --warn: #ffd479; --danger: #ff7b72;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.45 var(--mono); overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  button, select, input { font: inherit; color: var(--fg); background: var(--panel2);
+    border: 1px solid var(--line); border-radius: 3px; padding: 3px 7px; }
+  button { cursor: pointer; }
+  button:hover { border-color: #4a5055; background: #32363a; }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .4; cursor: default; }
+  input[type=range] { padding: 0; }
+  input[type=color] { padding: 0; width: 28px; height: 22px; }
+  input.mini { width: 74px; }
+  #toolbar { display: flex; align-items: center; gap: 10px; padding: 5px 8px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .group { display: flex; align-items: center; gap: 4px; }
+  .group + .group { border-left: 1px solid var(--line); padding-left: 10px; }
+  #time { width: 220px; }
+  main { flex: 1; display: flex; min-height: 0; }
+  aside { width: 250px; min-width: 250px; background: var(--panel); border-right: 1px solid var(--line);
+    overflow-y: auto; }
+  aside:last-child { border-right: 0; border-left: 1px solid var(--line); }
+  #center { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #editor-wrap { flex: 1; position: relative; min-height: 120px; }
+  #editor { width: 100%; height: 100%; display: block; touch-action: none; }
+  #hud { position: absolute; left: 8px; bottom: 6px; color: var(--dim); pointer-events: none; }
+  #hud b { color: var(--accent); font-weight: 500; }
+  section.panel { border-bottom: 1px solid var(--line); }
+  section.panel > h2 { margin: 0; padding: 5px 8px; font-size: 11px; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--dim); background: var(--panel2); font-weight: 600;
+    display: flex; justify-content: space-between; gap: 6px; }
+  section.panel > div { padding: 6px 8px; }
+  .row { padding: 2px 6px; border-radius: 3px; cursor: pointer; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  .row:hover, .row.hov { background: #2f3337; }
+  .row.sel { background: #24404d; color: #fff; }
+  .group { margin: 6px 0 2px; color: var(--dim); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; display: flex; align-items: center; gap: 4px; }
+  .group button { padding: 0 4px; font-size: 11px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+  .tag { float: right; color: var(--dim); font-size: 10px; }
+  label.f { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  label.f > span { flex: 0 0 78px; color: var(--dim); }
+  label.f input, label.f select { flex: 1; min-width: 0; }
+  label.f.chk { gap: 8px; }
+  .muted { color: var(--dim); font-size: 12px; }
+  .btns { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .kv b { color: var(--accent); font-weight: 500; }
+  #preview-wrap { height: 150px; padding: 0 !important; }
+  #preview { width: 100%; height: 100%; display: block; }
+  #timeline-panel { height: 270px; display: flex; flex-direction: column; }
+  #timeline-panel > div { padding: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #bottom { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #timeline { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #graph-pane { flex: 1; min-height: 0; display: none; flex-direction: column; }
+  #graph-wrap { flex: 1; min-height: 0; }
+  #graph { width: 100%; height: 100%; display: block; }
+  #graph-toolbar { display: none; align-items: center; gap: 6px; padding: 4px 6px;
+    border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .tabs { display: flex; gap: 4px; }
+  .tabs button { padding: 0 6px; font-size: 11px; }
+  .tl { display: flex; flex: 1; min-height: 0; }
+  .tl-labels { width: 190px; min-width: 190px; overflow: hidden; border-right: 1px solid var(--line); }
+  .tl-ruler-label, .tl-label { height: 19px; line-height: 19px; padding: 0 6px; font-size: 11px;
+    color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .tl-label.sel { color: var(--accent); background: #24404d; }
+  .tl-scroll { flex: 1; overflow: auto; position: relative; }
+  .tl-inner { position: relative; min-height: 100%; }
+  .tl-ruler { height: 19px; position: relative; border-bottom: 1px solid var(--line); }
+  .tick { position: absolute; top: 0; height: 19px; border-left: 1px solid #333; color: var(--dim);
+    font-size: 10px; padding-left: 2px; }
+  .tick.major { border-left-color: #555; color: #aeb6bc; }
+  .tl-track { height: 19px; position: relative; border-bottom: 1px solid #26292c; }
+  .tl-track:hover { background: #24282b; }
+  .key { position: absolute; top: 4px; width: 9px; height: 9px; background: #d8d8d8;
+    transform: translateX(-50%) rotate(45deg); cursor: ew-resize; }
+  .key.stepped { background: var(--warn); border-radius: 0; transform: translateX(-50%); }
+  .key.sel { background: var(--accent); }
+  .tl-playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); pointer-events: none; }
+  .tl-loop { position: absolute; top: 0; height: 19px; background: rgba(127,212,255,.10); pointer-events: none; }
+  .tl-toolbar { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-top: 1px solid var(--line); }
+  .menu { position: fixed; z-index: 50; background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 4px; padding: 4px; display: none; min-width: 220px; box-shadow: 0 8px 24px #0008; }
+  .menu.open { display: block; }
+  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; }
+  .menu button:hover { background: #3a4045; }
+</style>
+</head>
+<body>
+<header id="toolbar">
+  <div class="group">
+    <strong style="color:var(--accent)">rig2d</strong>
+    <button data-menu="file">File ▾</button>
+    <button data-menu="edit">Edit ▾</button>
+    <button data-menu="new">New ▾</button>
+    <button data-menu="export">Export ▾</button>
+    <button data-menu="view">View ▾</button>
+    <button data-menu="help">?</button>
+    <button id="mode" title="Setup / Animate (ctrl+TAB)">Setup</button>
+  </div>
+  <div class="group" id="tools"></div>
+  <div class="group">
+    <select id="animation" title="Animation"></select>
+    <button id="first" title="First (Q)">|◀</button>
+    <button id="prevKey" title="Previous key (S)">◀K</button>
+    <button id="prevFrame" title="Previous frame (F)">◀</button>
+    <button id="playBack" title="Play backward (A)">⏴</button>
+    <button id="play" title="Play forward (D)">▶</button>
+    <button id="nextFrame" title="Next frame (R)">▶</button>
+    <button id="nextKey" title="Next key (W)">K▶</button>
+    <button id="last" title="Last (E)">▶|</button>
+    <button id="stepped" title="Stepped playback">Step</button>
+    <select id="speed" title="Playback speed">
+      <option value="0.25">0.25×</option>
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+    </select>
+    <input id="time" type="range" min="0" max="1" step="0.001" value="0" title="Time">
+    <label class="muted">fps <input id="fps" type="number" min="1" max="240" value="30" style="width:56px"></label>
+    <button id="loop" title="Repeat (ctrl+R)">Loop</button>
+    <button id="autokey" title="Auto key (ctrl+shift+A)">Auto</button>
+  </div>
+  <div class="group" id="options"></div>
+</header>
+
+<main>
+  <aside id="left">
+    <section class="panel"><h2>Tree</h2><div id="tree"></div></section>
+    <section class="panel"><h2>Weights</h2><div id="weights"></div></section>
+    <section class="panel"><h2>Mesh Tools</h2><div id="meshtools"></div></section>
+    <section class="panel"><h2>Slot Color</h2><div id="slotcolor"></div></section>
+  </aside>
+
+  <div id="center">
+    <div id="editor-wrap"><canvas id="editor"></canvas><div id="hud"></div></div>
+    <section class="panel" id="timeline-panel">
+      <h2>Dopesheet / Graph <span id="anim-label" class="muted"></span>
+        <span class="tabs"><button data-tab="dopesheet" class="on">keys</button><button data-tab="graph">graph</button></span>
+      </h2>
+      <div id="bottom">
+        <div id="timeline"></div>
+        <div id="graph-pane">
+          <div id="graph-wrap"><canvas id="graph"></canvas></div>
+          <div id="graph-toolbar"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <aside id="right">
+    <section class="panel"><h2>Properties</h2><div id="props"></div></section>
+    <section class="panel"><h2>Animations</h2><div id="anims"></div></section>
+    <section class="panel"><h2>Preview</h2><div id="preview-wrap"><canvas id="preview"></canvas></div></section>
+    <section class="panel"><h2>Ghosting</h2><div id="ghost"></div></section>
+    <section class="panel"><h2>Metrics</h2><div id="metrics"></div></section>
+  </aside>
+</main>
+
+<div id="menu" class="menu"></div>
+<input type="file" id="fileinput" hidden multiple>
+<script type="module" src="./src/app.js"></script>
+</body>
+</html>
