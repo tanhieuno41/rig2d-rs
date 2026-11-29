@@ -66,30 +66,48 @@ impl App {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         self.viewport_size = rect.size();
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_gray(24));
-
+        // Spine's editor view: a faint checkerboard under a grid, so the skeleton
+        // reads as being on a working surface rather than in a void.
+        painter.rect_filled(rect, 0.0, crate::theme::VIEW_BG);
+        self.draw_checkers(&painter, rect);
         if self.show_grid {
             self.draw_grid(&painter, rect);
         }
 
-        // Ghosts of the previous frames, drawn under the live pose.
-        let ghosts: Vec<Vec<(Pos2, Pos2)>> = if self.show_ghost {
-            let mut out = Vec::new();
-            for k in 1..=4 {
-                let t = self.time - k as f64 / self.fps();
-                if t < 0.0 {
-                    break;
+        // Ghosts of the nearby frames, drawn under the live pose. Counts, tints,
+        // keyframe ghosts and motion vectors all come from the Ghosting view.
+        if self.show_ghost {
+            let fps = self.fps().max(1e-6);
+            let step = self.ghost.step.max(1) as f64;
+            let highest = self.ghost.before.max(self.ghost.after).max(0) as f64;
+            if self.ghost.frames {
+                for k in 1..=(self.ghost.before.max(0) as i64) {
+                    let t = self.time - k as f64 * step / fps;
+                    if t < 0.0 && !self.ghost.loop_ghosts {
+                        break;
+                    }
+                    let t = if t < 0.0 && self.ghost.loop_ghosts { self.pose.duration + t } else { t };
+                    self.draw_ghost(&painter, rect, t, self.ghost.tint_before, k as f32 / highest.max(1.0) as f32, false);
                 }
-                out.push(self.bone_lines_at(t, rect));
+                for k in 1..=(self.ghost.after.max(0) as i64) {
+                    let t = self.time + k as f64 * step / fps;
+                    if t > self.pose.duration && !self.ghost.loop_ghosts {
+                        break;
+                    }
+                    let t = if t > self.pose.duration && self.ghost.loop_ghosts { t - self.pose.duration } else { t };
+                    self.draw_ghost(&painter, rect, t, self.ghost.tint_after, k as f32 / highest.max(1.0) as f32, true);
+                }
             }
-            out
-        } else {
-            Vec::new()
-        };
-        for (i, bones) in ghosts.iter().enumerate() {
-            let alpha = 60u8.saturating_sub(i as u8 * 12);
-            for (a, b) in bones {
-                painter.line_segment([*a, *b], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 200, 255, alpha)));
+            if self.ghost.keyframes {
+                for t in self.neighbour_key_times(self.ghost.before.max(0), false) {
+                    self.draw_ghost(&painter, rect, t, self.ghost.tint_before, 1.0, false);
+                }
+                for t in self.neighbour_key_times(self.ghost.after.max(0), true) {
+                    self.draw_ghost(&painter, rect, t, self.ghost.tint_after, 1.0, true);
+                }
+            }
+            if self.ghost.motion_vectors {
+                self.draw_motion_vectors(&painter, rect);
             }
         }
 
@@ -105,11 +123,144 @@ impl App {
         if self.show_bones {
             self.draw_bones(&painter, rect, &pose);
         }
+        self.draw_rulers(ui, &painter, rect);
         self.handle_input(ui, &response, rect, &pose);
         // An edit during input refreshed the pose already; only put the snapshot
         // back when nothing changed.
         if self.pose_generation == generation {
             self.pose = pose;
+        }
+    }
+
+    /// The checkerboard Spine shows behind the rig in the editor view.
+    fn draw_checkers(&self, painter: &egui::Painter, rect: Rect) {
+        let size = 16.0 * self.camera.zoom.clamp(0.5, 4.0) as f32;
+        let cols = (rect.width() / size).ceil() as i32;
+        let rows = (rect.height() / size).ceil() as i32;
+        for y in 0..rows {
+            for x in 0..cols {
+                let even = (x + y) % 2 == 0;
+                if !even {
+                    continue;
+                }
+                let min = rect.min + egui::vec2(x as f32 * size, y as f32 * size);
+                let tile = Rect::from_min_size(min, egui::vec2(size, size)).intersect(rect);
+                if tile.is_positive() {
+                    painter.rect_filled(tile, 0.0, crate::theme::CHECKER_A);
+                }
+            }
+        }
+    }
+
+    /// Draw one ghost of the rig at `time`, tinted by the Ghosting view's colour.
+    fn draw_ghost(&self, painter: &egui::Painter, rect: Rect, time: f64, tint: [f32; 4], fade: f32, after: bool) {
+        if !(0.0..=self.pose.duration.max(1e-6)).contains(&time) {
+            return;
+        }
+        let mut sk = Skeleton::new(&self.project);
+        sk.apply_animation(&self.animation, time);
+        let alpha = (tint[3] * (1.0 - 0.55 * fade.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        let color = Color32::from_rgba_unmultiplied(
+            (tint[0] * 255.0) as u8,
+            (tint[1] * 255.0) as u8,
+            (tint[2] * 255.0) as u8,
+            (alpha * 255.0) as u8,
+        );
+        for bone in &sk.bones {
+            if bone.length == 0.0 {
+                continue;
+            }
+            let (tx, ty) = bone.tip();
+            painter.line_segment(
+                [self.to_screen(rect, bone.mat.world_x, bone.mat.world_y), self.to_screen(rect, tx, ty)],
+                Stroke::new(if after { 1.0_f32 } else { 1.5_f32 }, color),
+            );
+            if self.ghost.anchor {
+                painter.circle_filled(self.to_screen(rect, bone.mat.world_x, bone.mat.world_y), 2.0, color);
+            }
+        }
+    }
+
+    /// The key times nearest the playhead, for keyframe ghosting.
+    fn neighbour_key_times(&self, count: i32, forward: bool) -> Vec<f64> {
+        let mut times: Vec<f64> = Vec::new();
+        let Some(anim) = self.project.animations.get(&self.animation) else { return times };
+        let mut all: Vec<f64> = keys::animation_channels(anim).iter().flat_map(|c| (0..c.keys.len()).map(|i| c.keys.time_at(i))).collect();
+        all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        all.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let head = self.time;
+        let iter: Vec<f64> = if forward {
+            all.into_iter().filter(|t| *t > head + 1e-9).collect()
+        } else {
+            let mut back: Vec<f64> = all.into_iter().filter(|t| *t < head - 1e-9).collect();
+            back.reverse();
+            back
+        };
+        times.extend(iter.into_iter().take(count.max(0) as usize));
+        times
+    }
+
+    /// Motion vectors: a short tail behind or ahead of every bone tip.
+    fn draw_motion_vectors(&self, painter: &egui::Painter, rect: Rect) {
+        let step = self.ghost.step.max(1) as f64 / self.fps().max(1e-6);
+        let mut before = Skeleton::new(&self.project);
+        before.apply_animation(&self.animation, (self.time - step).max(0.0));
+        let mut after = Skeleton::new(&self.project);
+        after.apply_animation(&self.animation, (self.time + step).min(self.pose.duration));
+        let tint = |c: [f32; 4]| Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8);
+        for (a, b) in before.bones.iter().zip(after.bones.iter()) {
+            let distance = ((b.mat.world_x - a.mat.world_x).powi(2) + (b.mat.world_y - a.mat.world_y).powi(2)).sqrt();
+            if distance < self.ghost.threshold {
+                continue;
+            }
+            let (ax, ay) = (a.mat.world_x, a.mat.world_y);
+            let (bx, by) = (b.mat.world_x, b.mat.world_y);
+            painter.line_segment(
+                [self.to_screen(rect, ax * 2.0 - bx, ay * 2.0 - by), self.to_screen(rect, ax, ay)],
+                Stroke::new(1.0_f32, tint(self.ghost.tint_before)),
+            );
+            painter.line_segment(
+                [self.to_screen(rect, bx, by), self.to_screen(rect, bx * 2.0 - ax, by * 2.0 - ay)],
+                Stroke::new(1.0_f32, tint(self.ghost.tint_after)),
+            );
+        }
+    }
+
+    /// World-coordinate rulers along the top and left edges, like the ones in
+    /// Spine's viewport (the mouse lines read out the pose).
+    fn draw_rulers(&self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect) {
+        let stroke = Stroke::new(1.0_f32, crate::theme::LINE);
+        painter.line_segment([egui::pos2(rect.left(), rect.top() + 14.0), egui::pos2(rect.right(), rect.top() + 14.0)], stroke);
+        painter.line_segment([egui::pos2(rect.left() + 14.0, rect.top()), egui::pos2(rect.left() + 14.0, rect.bottom())], stroke);
+        let font = FontId::proportional(9.0);
+        let step = 100.0;
+        let (min_x, max_x) = (self.camera.x - rect.width() as f64 / 2.0 / self.camera.zoom, self.camera.x + rect.width() as f64 / 2.0 / self.camera.zoom);
+        let (min_y, max_y) = (self.camera.y - rect.height() as f64 / 2.0 / self.camera.zoom, self.camera.y + rect.height() as f64 / 2.0 / self.camera.zoom);
+        let mut x = (min_x / step).floor() * step;
+        while x <= max_x {
+            let sx = self.to_screen(rect, x, 0.0).x;
+            if sx > rect.left() + 16.0 {
+                painter.text(egui::pos2(sx + 2.0, rect.top() + 1.0), Align2::LEFT_TOP, format!("{x:.0}"), font.clone(), crate::theme::TEXT_FAINT);
+            }
+            x += step;
+        }
+        let mut y = (min_y / step).floor() * step;
+        while y <= max_y {
+            let sy = self.to_screen(rect, 0.0, y).y;
+            if sy > rect.top() + 16.0 {
+                painter.text(egui::pos2(rect.left() + 1.0, sy + 1.0), Align2::LEFT_TOP, format!("{y:.0}"), font.clone(), crate::theme::TEXT_FAINT);
+            }
+            y += step;
+        }
+        if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
+            if rect.contains(hover) {
+                let (wx, wy) = self.to_world(rect, hover);
+                painter.line_segment([egui::pos2(rect.left(), hover.y), egui::pos2(rect.right(), hover.y)], Stroke::new(1.0_f32, crate::theme::LINE_SOFT));
+                painter.line_segment([egui::pos2(hover.x, rect.top()), egui::pos2(hover.x, rect.bottom())], Stroke::new(1.0_f32, crate::theme::LINE_SOFT));
+                let label = format!("{wx:.1}, {wy:.1}");
+                let anchor = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
+                painter.text(anchor, Align2::RIGHT_BOTTOM, label, FontId::monospace(10.0), crate::theme::TEXT_DIM);
+            }
         }
     }
 
@@ -126,7 +277,7 @@ impl App {
         };
         let (min_x, max_x) = (self.camera.x - rect.width() as f64 / 2.0 / zoom, self.camera.x + rect.width() as f64 / 2.0 / zoom);
         let (min_y, max_y) = (self.camera.y - rect.height() as f64 / 2.0 / zoom, self.camera.y + rect.height() as f64 / 2.0 / zoom);
-        let stroke = Stroke::new(1.0_f32, Color32::from_gray(38));
+        let stroke = Stroke::new(1.0_f32, crate::theme::GRID);
         let mut x = (min_x / step).floor() * step;
         while x <= max_x {
             let sx = self.to_screen(rect, x, 0.0).x;
@@ -140,23 +291,9 @@ impl App {
             y += step;
         }
         let origin = self.to_screen(rect, 0.0, 0.0);
-        let axis = Stroke::new(1.0_f32, Color32::from_gray(70));
+        let axis = Stroke::new(1.0_f32, crate::theme::GRID_AXIS);
         painter.line_segment([Pos2::new(rect.left(), origin.y), Pos2::new(rect.right(), origin.y)], axis);
         painter.line_segment([Pos2::new(origin.x, rect.top()), Pos2::new(origin.x, rect.bottom())], axis);
-    }
-
-    /// Bone segments of another frame, for ghosting.
-    fn bone_lines_at(&self, time: f64, rect: Rect) -> Vec<(Pos2, Pos2)> {
-        let mut sk = Skeleton::new(&self.project);
-        sk.apply_animation(&self.animation, time);
-        sk.bones
-            .iter()
-            .filter(|b| b.length != 0.0)
-            .map(|b| {
-                let (tx, ty) = b.tip();
-                (self.to_screen(rect, b.mat.world_x, b.mat.world_y), self.to_screen(rect, tx, ty))
-            })
-            .collect()
     }
 
     fn draw_attachments(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, pose: &Pose) {
@@ -198,7 +335,10 @@ impl App {
                         }
                     }
                     if !filled {
-                        painter.add(Shape::convex_polygon(points.clone(), tint, Stroke::NONE));
+                        // Spine draws an attachment image it cannot find in grey,
+                        // never as a solid white quad.
+                        let placeholder = if self.show_images { crate::theme::TEXT_FAINT.gamma_multiply(0.45) } else { tint };
+                        painter.add(Shape::convex_polygon(points.clone(), placeholder, Stroke::NONE));
                     }
                     if highlighted || self.show_mesh {
                         stroke_polygon(painter, &points, highlighted);
@@ -297,7 +437,7 @@ impl App {
         for geo in &pose.geometries {
             match geo {
                 AttachmentGeometry::Mesh { world, triangles, .. } => {
-                    let stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 200, 255, 140));
+                    let stroke = Stroke::new(1.0_f32, crate::theme::MESH.gamma_multiply(0.7));
                     for t in triangles.chunks(3) {
                         if t.len() < 3 {
                             continue;
@@ -308,7 +448,7 @@ impl App {
                         painter.add(Shape::line(closed, stroke));
                     }
                     for i in (0..world.len()).step_by(2) {
-                        painter.circle_filled(self.to_screen(rect, world[i], world[i + 1]), 2.5, Color32::from_rgb(255, 220, 120));
+                        painter.circle_filled(self.to_screen(rect, world[i], world[i + 1]), 2.5, crate::theme::KEY);
                     }
                 }
                 AttachmentGeometry::Outline { world, .. } => {
@@ -358,13 +498,13 @@ impl App {
                 self.to_screen(rect, x, y)
             };
             let is_selected = selected.as_deref() == Some(bone.name.as_str());
-            let color = if is_selected { Color32::from_rgb(127, 212, 255) } else { Color32::from_rgb(200, 160, 90) };
+            let color = if is_selected { crate::theme::BONE_SELECTED } else { crate::theme::BONE };
             if bone.length != 0.0 {
                 painter.line_segment([origin, tip], Stroke::new(if is_selected { 2.5_f32 } else { 1.5_f32 }, color));
             }
             painter.circle_filled(origin, 3.5, color);
             if is_selected {
-                painter.circle_stroke(origin, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(127, 212, 255)));
+                painter.circle_stroke(origin, 6.0, Stroke::new(1.0_f32, crate::theme::BONE_SELECTED));
                 painter.text(tip + Vec2::new(6.0, -6.0), Align2::LEFT_BOTTOM, &bone.name, FontId::proportional(12.0), color);
             }
         }
@@ -512,7 +652,7 @@ impl App {
         }
     }
 
-    fn begin_drag(&mut self, rect: Rect, pointer: Pos2, pose: &Pose) -> Option<Drag> {
+    pub fn begin_drag(&mut self, rect: Rect, pointer: Pos2, pose: &Pose) -> Option<Drag> {
         let world = self.to_world(rect, pointer);
         match self.tool {
             Tool::Weights => {
@@ -540,7 +680,63 @@ impl App {
                 self.snapshot();
                 Some(Drag::Vertex { slot, att, index })
             }
-            Tool::Move | Tool::Rotate | Tool::Scale | Tool::Select => {
+            Tool::Create => {
+                // Create tool: a drag from empty space makes a new bone whose length
+                // is the drag distance, exactly like dragging in Spine's setup pose.
+                let parent = self.selected_bone_name();
+                let parent_xy = parent
+                    .as_deref()
+                    .and_then(|p| self.project.bones.iter().find(|b| b.name == p))
+                    .map(|b| (b.x(), b.y()))
+                    .unwrap_or((0.0, 0.0));
+                self.snapshot();
+                let name = ops::add_bone(&mut self.project, "bone", parent.as_deref());
+                if let Some(bone) = self.project.bones.iter_mut().find(|b| b.name == name) {
+                    bone.x = Some(world.0 - parent_xy.0);
+                    bone.y = Some(world.1 - parent_xy.1);
+                }
+                let name_copy = name.clone();
+                self.selection = Some(Selection::Bone(name.clone()));
+                self.status = format!("created bone {name_copy}");
+                self.refresh();
+                let bone_index = pose.bone_index(&name).or(self.project.bones.iter().position(|b| b.name == name));
+                let bone_index = bone_index?;
+                let bone = &pose.bones.get(bone_index)?;
+                let parent_inv = bone.parent.map(|p| pose.bones[p].mat);
+                let (gx, gy) = match parent_inv {
+                    Some(mat) => mat.inverse_point(world.0, world.1),
+                    None => world,
+                };
+                Some(Drag::Bone {
+                    name: name.clone(),
+                    grab: (gx, gy),
+                    base_x: 0.0,
+                    base_y: 0.0,
+                    base_rotation: 0.0,
+                    base_scale: (1.0, 1.0),
+                    start_world: world,
+                })
+            }
+            Tool::Pose => {
+                // Pose tool: rotate the chain that reaches the grabbed bone, like
+                // Spine's multi-bone IK posing, by driving the parent of the hit bone.
+                let bone_index = self.bone_at(pose, world).or_else(|| self.selected_bone_index(pose))?;
+                let target = pose.bones[bone_index].parent.unwrap_or(bone_index);
+                let bone = &pose.bones[target];
+                let name = bone.name.clone();
+                let (x, y, rotation, scale_x, scale_y) = self.bone_edit_values(&name);
+                self.snapshot();
+                Some(Drag::Bone {
+                    name,
+                    grab: (0.0, 0.0),
+                    base_x: x,
+                    base_y: y,
+                    base_rotation: rotation,
+                    base_scale: (scale_x, scale_y),
+                    start_world: world,
+                })
+            }
+            Tool::Move | Tool::Rotate | Tool::Scale | Tool::Shear | Tool::Select => {
                 let bone_index = self.bone_at(pose, world).or_else(|| self.selected_bone_index(pose))?;
                 let bone = &pose.bones[bone_index];
                 let name = bone.name.clone();
@@ -607,6 +803,14 @@ impl App {
                             let next = *base_rotation + (a1 - a0).to_degrees();
                             self.write_bone_rotation(name, next);
                         }
+                        Tool::Pose => {
+                            let bone_index = pose.bone_index(name);
+                            let origin = bone_index.map(|i| (pose.bones[i].mat.world_x, pose.bones[i].mat.world_y)).unwrap_or((0.0, 0.0));
+                            let a0 = (start_world.1 - origin.1).atan2(start_world.0 - origin.0);
+                            let a1 = (world.1 - origin.1).atan2(world.0 - origin.0);
+                            let next = *base_rotation + (a1 - a0).to_degrees();
+                            self.write_bone_rotation(name, next);
+                        }
                         Tool::Scale => {
                             let bone_index = pose.bone_index(name);
                             let origin = bone_index.map(|i| (pose.bones[i].mat.world_x, pose.bones[i].mat.world_y)).unwrap_or((0.0, 0.0));
@@ -614,6 +818,14 @@ impl App {
                             let d1 = ((world.0 - origin.0).powi(2) + (world.1 - origin.1).powi(2)).sqrt();
                             let ratio = (d1 / d0).clamp(0.05, 20.0);
                             self.write_bone_scale(name, base_scale.0 * ratio, base_scale.1 * ratio);
+                        }
+                        Tool::Shear => {
+                            let bone_index = pose.bone_index(name);
+                            let origin = bone_index.map(|i| (pose.bones[i].mat.world_x, pose.bones[i].mat.world_y)).unwrap_or((0.0, 0.0));
+                            let a0 = (start_world.1 - origin.1).atan2(start_world.0 - origin.0);
+                            let a1 = (world.1 - origin.1).atan2(world.0 - origin.0);
+                            let shear = (a1 - a0).to_degrees();
+                            self.write_bone_shear(name, shear);
                         }
                         _ => {
                             let parent = pose.bone_index(name).and_then(|i| pose.bones[i].parent);
@@ -798,6 +1010,19 @@ impl App {
         let Some(index) = (0..keys.len()).find(|&i| (keys.time_at(i) - time).abs() < 1e-6) else { return false };
         keys.set_value(index, prop, ops::round_to(value, 4))
     }
+
+    /// Shear tool: accumulates the drag angle into the bone's `shearY`.
+    pub fn write_bone_shear(&mut self, bone: &str, degrees: f64) {
+        let current = self.project.bones.iter().find(|b| b.name == bone).map(|b| b.shear_y()).unwrap_or(0.0);
+        let value = current + degrees;
+        if let Some(b) = self.project.bones.iter_mut().find(|b| b.name == bone) {
+            b.shear_y = Some(ops::round_to(value, 4));
+        }
+        if self.autokey {
+            self.key_pose();
+        }
+    }
+
 }
 
 fn segment_distance(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {

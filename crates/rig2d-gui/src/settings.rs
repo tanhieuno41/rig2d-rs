@@ -69,6 +69,9 @@ impl Settings {
     pub fn load_from(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
+            // A file written by another tool may start with a UTF-8 BOM, which
+            // serde_json refuses; strip it rather than lose the preferences.
+            .map(|text| text.trim_start_matches('\u{feff}').to_string())
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
@@ -113,6 +116,12 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded, settings, "what was saved is what comes back");
         assert_eq!(loaded.last_project.as_deref(), Some("E:/Spine/hero/hero.spine"));
+
+        // A UTF-8 BOM (PowerShell's Set-Content, Notepad) must not lose the file.
+        let mut bom = String::from("\u{feff}");
+        bom.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+        std::fs::write(&path, bom).unwrap();
+        assert_eq!(Settings::load_from(&path), settings, "a BOM is not corruption");
 
         // Missing file, garbage file, and a partial file all fall back to defaults.
         assert_eq!(Settings::load_from(&dir.join("missing.json")), Settings::default());

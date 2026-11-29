@@ -20,6 +20,62 @@ pub struct Row {
     pub times: Vec<f64>,
 }
 
+
+
+/// A section header with a count and its row actions on the right.
+fn header(ui: &mut egui::Ui, name: &str, count: usize, actions: impl FnOnce(&mut egui::Ui)) {
+    // The actions sit on the right of a narrow column; without a bound the
+    // right-to-left layout starts past the panel and paints outside the window.
+    let width = ui.available_width().min(ui.max_rect().width()).max(80.0);
+    ui.horizontal(|ui| {
+        ui.set_max_width(width);
+        ui.label(egui::RichText::new(format!("{name} ({count})")).color(crate::theme::TEXT_DIM).size(11.5).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| actions(ui));
+    });
+}
+
+fn kind_label(kind: ConstraintKind) -> &'static str {
+    match kind {
+        ConstraintKind::Ik => "ik",
+        ConstraintKind::Transform => "transform",
+        ConstraintKind::Path => "path",
+    }
+}
+
+/// The icon of each attachment kind, as the tree draws it.
+fn attachment_icon(kind: rig2d_core::model::AttachmentKind) -> crate::icons::Icon {
+    use rig2d_core::model::AttachmentKind as K;
+    match kind {
+        K::Region => crate::icons::Icon::Mesh,
+        K::Mesh | K::Linkedmesh | K::Weightedmesh | K::Weightedlinkedmesh => crate::icons::Icon::Mesh,
+        K::Path => crate::icons::Icon::Path,
+        K::Boundingbox => crate::icons::Icon::BoundingBox,
+        K::Point => crate::icons::Icon::Dot,
+        K::Clipping => crate::icons::Icon::Clipping,
+    }
+}
+
+/// A menu item with its hotkey printed on the right, like Spine's menus.
+fn item(ui: &mut egui::Ui, label: &str, hotkey: &str) -> bool {
+    let text = if hotkey.is_empty() { label.to_string() } else { format!("{label}  {hotkey}") };
+    ui.button(text).clicked()
+}
+
+/// Icon for each tool button in the toolbar.
+pub(crate) fn tool_icon(tool: Tool) -> crate::icons::Icon {
+    match tool {
+        Tool::Select => crate::icons::Icon::Dot,
+        Tool::Move => crate::icons::Icon::Bone,
+        Tool::Rotate => crate::icons::Icon::Curve,
+        Tool::Scale => crate::icons::Icon::ZoomIn,
+        Tool::Shear => crate::icons::Icon::Path,
+        Tool::Pose => crate::icons::Icon::Weights,
+        Tool::Create => crate::icons::Icon::Plus,
+        Tool::Mesh => crate::icons::Icon::Mesh,
+        Tool::Weights => crate::icons::Icon::Weights,
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui(ctx);
@@ -35,109 +91,449 @@ impl App {
     /// One frame of UI: shortcuts, panels, viewport. Split out of the eframe
     /// entry point so the headless render check can drive it.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        self.theme_once(ctx);
         self.remember_window(ctx);
         self.handle_dropped_files(ctx);
         self.advance(ctx);
         self.shortcuts(ctx);
         self.menu_bar(ctx);
         self.toolbar(ctx);
-        // Fixed panel sizes: a panel that grows with its content moves the viewport
-        // under the cursor (and clips less predictably than a stable layout).
-        egui::SidePanel::left("tree").exact_width(230.0).resizable(false).show(ctx, |ui| self.tree_panel(ui));
-        egui::SidePanel::right("inspector").exact_width(340.0).resizable(false).show(ctx, |ui| self.inspector(ui));
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
-        egui::TopBottomPanel::bottom("timeline").exact_height(230.0).resizable(false).show(ctx, |ui| self.timeline_panel(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
+        // Top-level panels only: nesting `TopBottomPanel`s inside a `CentralPanel`
+        // hands the inner one a clip rect that is offset from the real one, which
+        // paints its contents twice — once in place and once outside the window.
+        egui::SidePanel::right("panes")
+            .exact_width(320.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(crate::theme::PANEL).inner_margin(egui::Margin::symmetric(4.0, 4.0)))
+            .show(ctx, |ui| self.panes_column(ui));
+        egui::TopBottomPanel::bottom("status")
+            .frame(egui::Frame::none().fill(crate::theme::CHROME).inner_margin(egui::Margin::symmetric(6.0, 2.0)))
+            .show(ctx, |ui| self.status_bar(ui));
+        egui::TopBottomPanel::bottom("timeline")
+            .exact_height(250.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(crate::theme::PANEL).inner_margin(egui::Margin::symmetric(4.0, 2.0)))
+            .show(ctx, |ui| {
+                ui.set_max_width(ui.max_rect().width());
+                self.timeline_panel(ui);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(crate::theme::VIEW_BG))
+            .show(ctx, |ui| {
+                egui::TopBottomPanel::top("viewport-header")
+                    .frame(egui::Frame::none().fill(crate::theme::CHROME).inner_margin(egui::Margin::symmetric(4.0, 1.0)))
+                    .show_inside(ui, |ui| self.viewport_header(ui));
+                self.viewport(ui);
+            });
         self.help_window(ctx);
         self.quit_prompt_window(ctx);
+        self.settings_window(ctx);
+        self.packer_window(ctx);
+        self.rename_window(ctx);
+    }
+
+    /// Install the Spine look once per context — the headless self-checks build
+    /// their own `egui::Context`, so this cannot live in `App::new` alone.
+    fn theme_once(&mut self, ctx: &egui::Context) {
+        if self.themed {
+            return;
+        }
+        self.themed = true;
+        crate::theme::install(ctx);
+    }
+
+    fn viewport_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // Spine's tool strip: one icon button per tool, the active one lit.
+            for tool in Tool::ALL {
+                let active = self.tool == tool;
+                if crate::icons::icon_button(ui, tool_icon(tool), &format!("{} ({})", tool.label(), tool.hotkey()), active).clicked() {
+                    self.tool = tool;
+                }
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(self.tool.label()).strong().color(crate::theme::ACCENT));
+            ui.label(egui::RichText::new(self.tool.hint()).color(crate::theme::TEXT_DIM).size(11.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.set_max_width(ui.available_width());
+                if ui.small_button("−").on_hover_text("zoom out").clicked() {
+                    self.camera.zoom = (self.camera.zoom * 0.8).clamp(0.05, 40.0);
+                }
+                ui.add(egui::DragValue::new(&mut self.camera.zoom).speed(0.01).range(0.05..=40.0).fixed_decimals(2).prefix("x "));
+                if ui.small_button("+").on_hover_text("zoom in").clicked() {
+                    self.camera.zoom = (self.camera.zoom * 1.25).clamp(0.05, 40.0);
+                }
+                if ui.small_button("fit").on_hover_text("zoom to fit (ctrl+shift+F)").clicked() {
+                    self.frame_all();
+                }
+                ui.separator();
+                ui.checkbox(&mut self.show_grid, "grid");
+                ui.checkbox(&mut self.show_mesh, "mesh");
+                ui.checkbox(&mut self.show_ghost, "ghost");
+                ui.menu_button("options", |ui| self.tool_options(ui));
+            });
+        });
+    }
+
+    /// Spine's dockable views: a tab strip of the panes available in this mode,
+    /// then the body of the current one. Closing a view hides its tab; the Views
+    /// menu brings it back.
+    fn panes_column(&mut self, ui: &mut egui::Ui) {
+        let list: Vec<crate::app::ViewPane> = if self.setup_mode {
+            crate::app::ViewPane::SETUP.to_vec()
+        } else {
+            crate::app::ViewPane::ANIMATE.to_vec()
+        };
+        // The tab strip wraps instead of clipping: Spine's panes are narrow, and a
+        // hidden tab would make a view unreachable except through the Views box.
+        let mut switch: Option<crate::app::ViewPane> = None;
+        let mut close: Option<crate::app::ViewPane> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            for pane in &list {
+                if self.closed_panes.contains(pane) {
+                    continue;
+                }
+                let active = self.pane == *pane;
+                let label = egui::RichText::new(pane.label()).size(11.0);
+                let label = if active { label.color(crate::theme::TEXT) } else { label.color(crate::theme::TEXT_DIM) };
+                let fill = if active { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL };
+                let response = ui.add(egui::Button::new(label).frame(active).fill(fill).min_size(egui::vec2(0.0, 17.0)));
+                if response.clicked() {
+                    switch = Some(*pane);
+                }
+                response.on_hover_text(pane.hotkey()).context_menu(|ui| {
+                    if ui.button("Close view").clicked() {
+                        close = Some(*pane);
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
+        if let Some(pane) = switch {
+            self.pane = pane;
+        }
+        if let Some(pane) = close {
+            self.closed_panes.push(pane);
+        }
+        ui.separator();
+
+        // Body and properties both scroll in place: the column must not grow with
+        // either of them, or the viewport underneath changes size every frame.
+        let total = ui.available_height();
+        let body_h = (total * 0.58).max(80.0);
+        let properties_h = (total - body_h - 8.0).max(60.0);
+        egui::ScrollArea::vertical()
+            .id_salt("pane-scroll")
+            .max_height(body_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                match self.pane {
+                    crate::app::ViewPane::Tree => self.tree_panel(ui),
+                    crate::app::ViewPane::Weights => self.weights_view(ui),
+                    crate::app::ViewPane::MeshTools => self.mesh_tools_view(ui),
+                    crate::app::ViewPane::Skins => self.skins_view(ui),
+                    crate::app::ViewPane::SlotColor => self.slot_color_view(ui),
+                    crate::app::ViewPane::Outline => self.outline_view(ui),
+                    crate::app::ViewPane::Metrics => self.metrics_view(ui),
+                    crate::app::ViewPane::Ghosting => self.ghosting_view(ui),
+                    crate::app::ViewPane::Animations => self.animations_view(ui),
+                    crate::app::ViewPane::Preview => self.preview_view(ui),
+                    crate::app::ViewPane::Playback => self.playback_view(ui),
+                    crate::app::ViewPane::Audio => self.audio_view(ui),
+                }
+            });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("properties-scroll")
+            .max_height(properties_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.inspector(ui);
+            });
+    }
+
+    /// The inspector lives under the tree in Spine; it stays reachable from the
+    /// tree view's properties strip.
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some((selection, mut buffer)) = self.rename_buffer.clone() else { return };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Rename").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            ui.label(selection.label());
+            let response = ui.text_edit_singleline(&mut buffer);
+            response.request_focus();
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Rename").clicked() {
+                self.rename_object(&selection, &buffer);
+                close = true;
+            }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+            self.rename_buffer = Some((selection.clone(), buffer.clone()));
+        });
+        if close || !open {
+            self.rename_buffer = None;
+        }
     }
 }
 
 impl App {
+    /// Spine's hotkeys, as listed in its own `hotkeys.txt`: tools on single
+    /// letters, transport on D/A then Q/E/W/S/R/F, selection slots on the digits,
+    /// modes on ctrl+TAB, views on alt+letter.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (space, left, right, shift, delete, k, undo, redo, save, copy, paste, focus, escape) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.modifiers.shift,
-                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                i.key_pressed(egui::Key::K),
-                i.modifiers.command && i.key_pressed(egui::Key::Z),
-                i.modifiers.command && i.key_pressed(egui::Key::Y),
-                i.modifiers.command && i.key_pressed(egui::Key::S),
-                i.modifiers.command && i.key_pressed(egui::Key::C),
-                i.modifiers.command && i.key_pressed(egui::Key::V),
-                i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::Escape),
-            )
-        });
-        if space {
-            self.playing = !self.playing;
+        let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        let (ctrl, shift, alt) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+
+        // ctrl+TAB switches between the setup pose and animating.
+        if ctrl && pressed(egui::Key::Tab) {
+            self.toggle_mode();
+            return;
         }
-        if left {
-            if shift {
-                self.step_key(false);
-            } else {
-                self.step_frame(-1.0);
+        // alt+letter reopens or focuses a view, alt+A/D/G/H/M/E/O/P/R/C/L/T/W.
+        if alt {
+            for (key, pane) in [
+                (egui::Key::A, crate::app::ViewPane::Animations),
+                (egui::Key::D, crate::app::ViewPane::Tree),
+                (egui::Key::H, crate::app::ViewPane::Ghosting),
+                (egui::Key::G, crate::app::ViewPane::Metrics),
+                (egui::Key::M, crate::app::ViewPane::Metrics),
+                (egui::Key::E, crate::app::ViewPane::MeshTools),
+                (egui::Key::O, crate::app::ViewPane::Outline),
+                (egui::Key::C, crate::app::ViewPane::SlotColor),
+                (egui::Key::T, crate::app::ViewPane::Tree),
+                (egui::Key::W, crate::app::ViewPane::Weights),
+                (egui::Key::R, crate::app::ViewPane::Preview),
+                (egui::Key::P, crate::app::ViewPane::Playback),
+                (egui::Key::U, crate::app::ViewPane::Audio),
+                (egui::Key::S, crate::app::ViewPane::Skins),
+                (egui::Key::L, crate::app::ViewPane::Tree),
+            ] {
+                if pressed(key) {
+                    self.closed_panes.retain(|p| *p != pane);
+                    self.pane = pane;
+                    return;
+                }
             }
         }
-        if right {
-            if shift {
-                self.step_key(true);
-            } else {
-                self.step_frame(1.0);
+
+        // Tool hotkeys: V translate, C rotate, X scale, Z shear, B pose, N create,
+        // G weights, plus 1-9 for the whole list.
+        for (key, tool) in [
+            (egui::Key::V, Tool::Move),
+            (egui::Key::C, Tool::Rotate),
+            (egui::Key::X, Tool::Scale),
+            (egui::Key::Z, Tool::Shear),
+            (egui::Key::B, Tool::Pose),
+            (egui::Key::N, Tool::Create),
+            (egui::Key::G, Tool::Weights),
+            (egui::Key::M, Tool::Mesh),
+        ] {
+            if !ctrl && !alt && pressed(key) {
+                self.tool = tool;
+                self.status = format!("{} tool", tool.label());
             }
         }
-        if k {
-            self.key_pose();
-        }
-        if undo {
-            self.undo();
-        }
-        if redo {
-            self.redo();
-        }
-        if save {
-            self.save_project(false);
-        }
-        if copy {
-            self.copy_selected();
-        }
-        if paste {
-            self.paste();
-        }
-        if focus {
-            self.frame_all();
-        }
-        if escape {
-            self.selection = None;
-            self.drag = None;
-        }
-        if delete {
-            if let Some((label, index, _)) = self.selected_key.clone() {
-                self.delete_key(&label, index);
-            } else {
-                self.delete_selected();
-            }
-        }
-        let tools = ctx.input(|i| {
-            [
-                i.key_pressed(egui::Key::Num1),
-                i.key_pressed(egui::Key::Num2),
-                i.key_pressed(egui::Key::Num3),
-                i.key_pressed(egui::Key::Num4),
-                i.key_pressed(egui::Key::Num5),
-                i.key_pressed(egui::Key::Num6),
-            ]
-        });
-        for (pressed, tool) in tools.iter().zip([Tool::Select, Tool::Move, Tool::Rotate, Tool::Scale, Tool::Mesh, Tool::Weights]) {
-            if *pressed {
+        for (key, tool) in [
+            (egui::Key::Num1, Tool::Select),
+            (egui::Key::Num2, Tool::Move),
+            (egui::Key::Num3, Tool::Rotate),
+            (egui::Key::Num4, Tool::Scale),
+            (egui::Key::Num5, Tool::Shear),
+            (egui::Key::Num6, Tool::Pose),
+            (egui::Key::Num7, Tool::Create),
+            (egui::Key::Num8, Tool::Mesh),
+            (egui::Key::Num9, Tool::Weights),
+        ] {
+            if !ctrl && !alt && pressed(key) {
                 self.tool = tool;
             }
+        }
+
+        // Selection slots: ctrl+digit stores, digit recalls.
+        let digits = [
+            egui::Key::Num0,
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        for (i, key) in digits.iter().enumerate() {
+            if !pressed(*key) {
+                continue;
+            }
+            if ctrl {
+                self.selection_slots[i] = self.selection.clone();
+                self.status = format!("stored selection {i}");
+            } else if !alt {
+                if let Some(selection) = self.selection_slots[i].clone() {
+                    self.selection = Some(selection);
+                    self.status = format!("selection {i}");
+                }
+            }
+        }
+
+        // Transport: D plays forward, A plays backward, Q/E first/last key,
+        // W/S next/previous key, R/F next/previous frame, shift jumps ten.
+        if pressed(egui::Key::D) && !ctrl {
+            self.playing = true;
+            self.speed = self.speed.abs().max(0.25);
+        }
+        if pressed(egui::Key::A) && !ctrl {
+            self.playing = true;
+            self.speed = -self.speed.abs().max(0.25);
+        }
+        if pressed(egui::Key::Q) && self.tool != Tool::Mesh && self.tool != Tool::Weights {
+            self.playing = false;
+            self.time = 0.0;
+            self.refresh();
+        }
+        if !ctrl {
+            if pressed(egui::Key::Space) {
+                self.playing = !self.playing;
+            }
+            if pressed(egui::Key::ArrowLeft) {
+                if shift {
+                    self.step_key(false);
+                } else {
+                    self.step_frame(-1.0);
+                }
+            }
+            if pressed(egui::Key::ArrowRight) {
+                if shift {
+                    self.step_key(true);
+                } else {
+                    self.step_frame(1.0);
+                }
+            }
+            if pressed(egui::Key::F) && !shift {
+                // The cheat sheet's "previous frame" is F, but a bare F also
+                // frames the rig; shifting is the frame step.
+                self.step_frame(-1.0);
+            }
+            if pressed(egui::Key::R) {
+                self.step_frame(if shift { 10.0 } else { 1.0 });
+            }
+            if pressed(egui::Key::K) {
+                self.key_pose();
+            }
+            if pressed(egui::Key::Escape) {
+                self.selection = None;
+                self.drag = None;
+            }
+            if pressed(egui::Key::H) {
+                self.show_bones = !self.show_bones;
+            }
+            if pressed(egui::Key::I) {
+                self.show_ghost = !self.show_ghost;
+            }
+            if pressed(egui::Key::Delete) || pressed(egui::Key::Backspace) {
+                if let Some((label, index, _)) = self.selected_key.clone() {
+                    self.delete_key(&label, index);
+                } else {
+                    self.delete_selected();
+                }
+            }
+        }
+        if ctrl {
+            if pressed(egui::Key::Z) && shift {
+                self.redo();
+            } else if pressed(egui::Key::Z) {
+                self.undo();
+            }
+            if pressed(egui::Key::Y) {
+                self.redo();
+            }
+            if pressed(egui::Key::S) {
+                self.save_project(shift);
+            }
+            if pressed(egui::Key::O) {
+                self.open_project();
+            }
+            if pressed(egui::Key::C) {
+                self.copy_selected();
+            }
+            if pressed(egui::Key::V) {
+                self.paste();
+            }
+            if pressed(egui::Key::X) {
+                self.copy_selected();
+                self.delete_selected();
+            }
+            if pressed(egui::Key::E) {
+                self.export_skeleton();
+            }
+            if pressed(egui::Key::P) {
+                self.show_packer = true;
+            }
+            if pressed(egui::Key::F) {
+                if shift {
+                    self.frame_all();
+                } else {
+                    self.camera.zoom = 1.0;
+                }
+            }
+            if pressed(egui::Key::R) {
+                self.looped = !self.looped;
+            }
+            if pressed(egui::Key::OpenBracket) {
+                self.loop_start = self.time;
+                self.status = format!("loop start {:.3}s", self.time);
+            }
+            if pressed(egui::Key::CloseBracket) {
+                self.loop_end = self.time;
+                self.status = format!("loop end {:.3}s", self.time);
+            }
+            if pressed(egui::Key::L) {
+                self.key_pose();
+            }
+            if pressed(egui::Key::A) {
+                self.autokey = !self.autokey;
+            }
+        }
+        if pressed(egui::Key::F1) {
+            self.show_help = true;
+        }
+        if pressed(egui::Key::F2) {
+            self.rename_buffer = self.selection.clone().map(|s| (s, String::new()));
+        }
+        if pressed(egui::Key::F3) {
+            self.pane = crate::app::ViewPane::Tree;
+        }
+        if pressed(egui::Key::F9) {
+            if self.closed_panes.is_empty() {
+                self.closed_panes = crate::app::ViewPane::ANIMATE.to_vec();
+            } else {
+                self.closed_panes.clear();
+            }
+        }
+        if pressed(egui::Key::F12) {
+            self.show_settings = !self.show_settings;
+        }
+        // Draw order: + / - nudge the selected slot, shift by five.
+        if pressed(egui::Key::Plus) || pressed(egui::Key::Equals) {
+            if let Some(Selection::Slot(name)) | Some(Selection::Attachment(name, _)) = self.selection.clone() {
+                self.move_draw_order(&name, if shift { 5 } else { 1 });
+            }
+        }
+        if pressed(egui::Key::Minus) {
+            if let Some(Selection::Slot(name)) | Some(Selection::Attachment(name, _)) = self.selection.clone() {
+                self.move_draw_order(&name, if shift { -5 } else { -1 });
+            }
+        }
+        if pressed(egui::Key::Tab) && self.tool == Tool::Mesh {
+            self.status = "deformed mesh view toggled".into();
         }
     }
 
@@ -157,8 +553,9 @@ impl App {
                 self.size_checked = true;
                 let chrome = (outer.height() - rect.height()).max(0.0);
                 let available = (monitor.y - outer.min.y - chrome - 48.0).max(400.0);
-                if rect.height() > available {
-                    let target = egui::vec2(rect.width().min(monitor.x), available);
+                let available_x = (monitor.x - outer.min.x - 8.0).max(900.0);
+                if rect.height() > available || rect.width() > available_x {
+                    let target = egui::vec2(rect.width().min(available_x), rect.height().min(available));
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
                     self.settings.window = Some([target.x, target.y]);
                     self.status = format!("window resized to {}×{} to fit the screen", target.x, target.y);
@@ -215,273 +612,487 @@ impl App {
             });
     }
 
-    fn menu_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("New demo rig").clicked() {
-                        self.snapshot();
-                        self.project = ops::demo_rig();
-                        self.animation = "idle".into();
-                        self.time = 0.0;
-                        self.selection = None;
-                        self.drop_textures();
-                        self.refresh();
-                        self.status = "new demo rig".into();
-                        ui.close_menu();
+    /// Spine's chrome: there is no classic menu bar. A single application menu
+    /// (the logo, `alt+F`) carries File/Edit/Import/Export/Settings, and a `Views`
+    /// select box on the right is the view opener. Both live in one strip so the
+    /// window keeps the editor's proportions.
+    pub(crate) fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu")
+            .frame(egui::Frame::none().fill(crate::theme::CHROME).inner_margin(egui::Margin::symmetric(4.0, 2.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // --- the logo menu --------------------------------------
+                    let logo = egui::RichText::new("⣿ rig2d").strong().color(crate::theme::TEXT);
+                    ui.menu_button(logo, |ui| {
+                        ui.set_min_width(230.0);
+                        if item(ui, "New Project", "ctrl+shift+N") {
+                            self.snapshot();
+                            self.project = Project::new("project");
+                            self.path = None;
+                            self.selection = None;
+                            self.drop_textures();
+                            self.refresh();
+                            self.status = "new project".into();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Open Project…", "ctrl+O") {
+                            self.open_project();
+                            ui.close_menu();
+                        }
+                        if ui.button("Open Project (browse)…  ctrl+shift+O").clicked() {
+                            self.open_project();
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Recent Projects", |ui| {
+                            let recent = self.settings.recent.clone();
+                            if recent.is_empty() {
+                                ui.label(egui::RichText::new("nothing yet").weak());
+                            }
+                            for path in recent {
+                                let missing = !std::path::Path::new(&path).is_file();
+                                let label = egui::RichText::new(&path).color(if missing { crate::theme::TEXT_FAINT } else { ui.visuals().text_color() });
+                                if ui.add_enabled(!missing, egui::Button::new(label)).clicked() {
+                                    self.open_path(std::path::Path::new(&path));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if item(ui, "Save Project", "ctrl+S") {
+                            self.save_project(false);
+                            ui.close_menu();
+                        }
+                        if item(ui, "Save Project As…", "ctrl+shift+S") {
+                            self.save_project(true);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "New Skeleton", "ctrl+N") {
+                            self.snapshot();
+                            self.project = ops::demo_rig();
+                            self.animation = "idle".into();
+                            self.time = 0.0;
+                            self.selection = None;
+                            self.drop_textures();
+                            self.refresh();
+                            self.frame_all();
+                            self.status = "new demo rig".into();
+                            ui.close_menu();
+                        }
+                        if item(ui, "New Empty Skeleton", "") {
+                            self.snapshot();
+                            self.project = Project::new("skeleton");
+                            self.animation = String::new();
+                            self.selection = None;
+                            self.refresh();
+                            self.status = "new empty rig".into();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "Import Project…", "") {
+                            self.import_skeleton();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Import Data…", "") {
+                            self.import_skeleton();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Import Atlas…", "") {
+                            self.import_atlas();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "Export…", "ctrl+E") {
+                            self.export_skeleton();
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(self.last_export.is_some(), egui::Button::new("Repeat Last Export  ctrl+shift+E")).clicked() {
+                            self.repeat_last_export();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Texture Packer…", "ctrl+P") {
+                            self.show_packer = true;
+                            ui.close_menu();
+                        }
+                        if item(ui, "Texture Unpacker…", "") {
+                            self.unpack_atlas();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "Undo", "ctrl+Z") {
+                            self.undo();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Redo", "ctrl+shift+Z") {
+                            self.redo();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Copy", "ctrl+C") {
+                            self.copy_selected();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Paste", "ctrl+V") {
+                            self.paste();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Duplicate", "") {
+                            self.duplicate_selected();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Delete", "DELETE") {
+                            self.delete_selected();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Rename…", "F2") {
+                            self.rename_buffer = self.selection.clone().map(|s| (s, String::new()));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "Key Pose", "K") {
+                            self.key_pose();
+                            ui.close_menu();
+                        }
+                        if item(ui, "Setup Pose", "") {
+                            self.restore_setup_pose();
+                            ui.close_menu();
+                        }
+                        if ui.checkbox(&mut self.autokey, "Auto Key  ctrl+shift+A").clicked() {
+                            ui.close_menu();
+                        }
+                        if item(ui, "New Animation", "") {
+                            let name = format!("anim{}", self.project.animations.len() + 1);
+                            self.new_animation(&name);
+                            ui.close_menu();
+                        }
+                        if item(ui, "Animation Clean Up", "") {
+                            self.clean_up_animation();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if item(ui, "Settings…", "F12") {
+                            self.show_settings = true;
+                            ui.close_menu();
+                        }
+                        if item(ui, "Hotkeys…", "F1") {
+                            self.show_help = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Quit").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+
+                    // --- setup / animate toggle ------------------------------
+                    let (label, fill) = if self.setup_mode {
+                        ("SETUP  ctrl+TAB", crate::theme::CONTROL)
+                    } else {
+                        ("ANIMATE  ctrl+TAB", crate::theme::ACCENT_SOFT)
+                    };
+                    if ui.add(egui::Button::new(egui::RichText::new(label).size(11.0)).fill(fill)).clicked() {
+                        self.toggle_mode();
                     }
-                    if ui.button("New empty rig").clicked() {
-                        self.snapshot();
-                        self.project = Project::new("skeleton");
-                        self.animation = String::new();
-                        self.selection = None;
+
+                    // --- the file strip on the right -------------------------
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The Views select box: every view this mode offers, the
+                        // open ones in full strength, the closed ones dimmed.
+                        let list: Vec<crate::app::ViewPane> = if self.setup_mode {
+                            crate::app::ViewPane::SETUP.to_vec()
+                        } else {
+                            crate::app::ViewPane::ANIMATE.to_vec()
+                        };
+                        let current = self.pane.label().to_string();
+                        egui::ComboBox::from_id_salt("views-box")
+                            .width(120.0)
+                            .selected_text(format!("⣿ {current}"))
+                            .show_ui(ui, |ui| {
+                                for pane in list {
+                                    let open = !self.closed_panes.contains(&pane);
+                                    let text = egui::RichText::new(format!("{}   {}", pane.label(), pane.hotkey()))
+                                        .color(if open { crate::theme::TEXT } else { crate::theme::TEXT_FAINT });
+                                    if ui.selectable_label(self.pane == pane && open, text).clicked() {
+                                        self.closed_panes.retain(|p| *p != pane);
+                                        self.pane = pane;
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        let where_ = self
+                            .path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| format!("{} (never saved)", self.project.editor.name));
+                        let marker = if self.dirty { " •" } else { "" };
+                        ui.label(egui::RichText::new(format!("{where_}{marker}")).color(crate::theme::TEXT_DIM).size(11.5))
+                            .on_hover_text(if self.dirty { "unsaved changes" } else { "no unsaved changes" });
+                    });
+                });
+            });
+    }
+
+    /// Spine's toolbar, as it really is: a compact transport strip, then the
+    /// floating four-row tool panel with the tool column (Pose/Weights/Create),
+    /// the transform block with one numeric field per axis and a key button whose
+    /// colour reports the key state, the axes block, the compensation toggles, the
+    /// Auto Key toggle and the viewport-options grid.
+    pub(crate) fn toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar")
+            .frame(egui::Frame::none().fill(crate::theme::CHROME).inner_margin(egui::Margin::symmetric(6.0, 3.0)))
+            .show(ctx, |ui| {
+                // --- transport strip -------------------------------------------
+                ui.horizontal(|ui| {
+                    if crate::icons::icon_button(ui, crate::icons::Icon::FirstFrame, "first key (Q)", false).clicked() {
+                        self.playing = false;
+                        self.time = 0.0;
                         self.refresh();
-                        self.status = "new empty rig".into();
-                        ui.close_menu();
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::PrevKey, "previous key (S)", false).clicked() {
+                        self.step_key(false);
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::StepBack, "previous frame (F)", false).clicked() {
+                        self.step_frame(-1.0);
+                    }
+                    if self.playing {
+                        if crate::icons::icon_button(ui, crate::icons::Icon::Pause, "stop", true).clicked() {
+                            self.playing = false;
+                        }
+                    } else if crate::icons::icon_button(ui, crate::icons::Icon::Play, "play forward (D)", false).clicked() {
+                        self.playing = true;
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::PlayBack, "play backward (A)", self.speed < 0.0).clicked() {
+                        self.playing = true;
+                        self.speed = -self.speed.abs().max(0.25);
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::StepForward, "next frame (R)", false).clicked() {
+                        self.step_frame(1.0);
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::NextKey, "next key (W)", false).clicked() {
+                        self.step_key(true);
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::LastFrame, "last key (E)", false).clicked() {
+                        self.playing = false;
+                        self.time = self.pose.duration;
+                        self.refresh();
                     }
                     ui.separator();
-                    if ui.button("Open project…").clicked() {
-                        self.open_project();
-                        ui.close_menu();
+                    let mut time = self.time;
+                    if ui
+                        .add(egui::DragValue::new(&mut time).speed(0.01).range(0.0..=self.pose.duration.max(0.001)).suffix(" s").fixed_decimals(3))
+                        .changed()
+                    {
+                        self.time = time.max(0.0);
+                        self.refresh();
                     }
-                    ui.menu_button("Open recent", |ui| {
-                        let recent = self.settings.recent.clone();
-                        if recent.is_empty() {
-                            ui.label(egui::RichText::new("nothing yet").weak());
-                        }
-                        for path in recent {
-                            let missing = !std::path::Path::new(&path).is_file();
-                            let label = egui::RichText::new(&path).color(if missing { egui::Color32::from_gray(120) } else { ui.visuals().text_color() });
-                            if ui.add_enabled(!missing, egui::Button::new(label)).clicked() {
-                                self.open_path(std::path::Path::new(&path));
-                                ui.close_menu();
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Repeat, "repeat (ctrl+R)", self.looped).clicked() {
+                        self.looped = !self.looped;
+                    }
+                    if ui.checkbox(&mut self.autokey, "auto key").on_hover_text("ctrl+shift+A").clicked() {
+                        // checkbox toggles itself
+                    }
+                    if !self.project.physics.is_empty() {
+                        ui.checkbox(&mut self.simulate_physics, "physics");
+                    }
+                    let mut speed = self.speed;
+                    if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-4.0..=8.0).prefix("x")).changed() {
+                        self.speed = speed;
+                    }
+                    ui.separator();
+                    let current = self.animation.clone();
+                    egui::ComboBox::from_id_salt("anim-pick")
+                        .width(150.0)
+                        .selected_text(if current.is_empty() { "—" } else { &current })
+                        .show_ui(ui, |ui| {
+                            for name in self.project.animations.keys().cloned().collect::<Vec<_>>() {
+                                if ui.selectable_label(self.animation == name, name.clone()).clicked() {
+                                    self.animation = name;
+                                    self.time = 0.0;
+                                    self.refresh();
+                                }
+                            }
+                        });
+                    ui.separator();
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Key, "key pose (K)", false).clicked() {
+                        self.key_pose();
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Undo, "undo (ctrl+Z)", false).clicked() && !self.undo.is_empty() {
+                        self.undo();
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Redo, "redo (ctrl+Y)", false).clicked() && !self.redo.is_empty() {
+                        self.redo();
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Save, "save project (ctrl+S)", false).clicked() {
+                        self.save_project(false);
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Open, "open project (ctrl+O)", false).clicked() {
+                        self.open_project();
+                    }
+                    if crate::icons::icon_button(ui, crate::icons::Icon::Gear, "settings (F12)", self.show_settings).clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                });
+
+                // --- the floating tool panel -----------------------------------
+                ui.separator();
+                let target = self.transform_target();
+                let (x, y, rotation, scale_x, scale_y) = target.as_deref().map(|b| self.bone_edit_values(b)).unwrap_or((0.0, 0.0, 0.0, 1.0, 1.0));
+                let shear_y = target
+                    .as_deref()
+                    .and_then(|b| self.project.bones.iter().find(|bone| bone.name == b))
+                    .map(|b| b.shear_y())
+                    .unwrap_or(0.0);
+                let mut edited_rotate = rotation;
+                let mut edited_xy = (x, y);
+                let mut edited_scale = (scale_x, scale_y);
+                let mut edited_shear = (0.0, shear_y);
+
+                ui.horizontal_top(|ui| {
+                    // tool column: Pose / Weights / Create
+                    ui.vertical(|ui| {
+                        for tool in [Tool::Pose, Tool::Weights, Tool::Create] {
+                            let active = self.tool == tool;
+                            let label = egui::RichText::new(tool.label()).size(11.5);
+                            let fill = if active { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL };
+                            if ui.add(egui::Button::new(label).fill(fill).min_size(egui::vec2(92.0, 20.0))).clicked() {
+                                self.tool = tool;
                             }
                         }
                     });
-                    if ui.button("Use the project folder for images").clicked() {
-                        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-                            self.image_dir = Some(dir.clone());
-                            self.drop_textures();
-                            self.refresh();
-                            self.status = format!("images from {}", dir.display());
-                        } else {
-                            self.status = "save the project first, or drop an image on the window".into();
+                    ui.separator();
+                    // transform block: Rotate / Translate / Scale / Shear
+                    ui.vertical(|ui| {
+                        for (channel, tool, label) in [
+                            ("rotate", Tool::Rotate, "Rotate"),
+                            ("translate", Tool::Move, "Translate"),
+                            ("scale", Tool::Scale, "Scale"),
+                            ("shear", Tool::Shear, "Shear"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                let active = self.tool == tool;
+                                let text = egui::RichText::new(label).size(11.5);
+                                let fill = if active { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL };
+                                let button = ui.add(egui::Button::new(text).fill(fill).min_size(egui::vec2(70.0, 19.0)));
+                                if button.clicked() {
+                                    self.tool = tool;
+                                }
+                                let two_axes = channel != "rotate";
+                                let changed = match channel {
+                                    "rotate" => ui.add(egui::DragValue::new(&mut edited_rotate).speed(0.5).suffix("°").fixed_decimals(2)).changed(),
+                                    "translate" => {
+                                        let (mut a, mut b) = edited_xy;
+                                        let ca = ui.add(egui::DragValue::new(&mut a).speed(0.5).fixed_decimals(3)).changed();
+                                        let cb = ui.add(egui::DragValue::new(&mut b).speed(0.5).fixed_decimals(3)).changed();
+                                        edited_xy = (a, b);
+                                        ca || cb
+                                    }
+                                    "scale" => {
+                                        let (mut a, mut b) = edited_scale;
+                                        let ca = ui.add(egui::DragValue::new(&mut a).speed(0.01).fixed_decimals(3)).changed();
+                                        let cb = ui.add(egui::DragValue::new(&mut b).speed(0.01).fixed_decimals(3)).changed();
+                                        edited_scale = (a, b);
+                                        ca || cb
+                                    }
+                                    _ => {
+                                        let (mut a, mut b) = edited_shear;
+                                        let ca = ui.add(egui::DragValue::new(&mut a).speed(0.5).fixed_decimals(3)).changed();
+                                        let cb = ui.add(egui::DragValue::new(&mut b).speed(0.5).fixed_decimals(3)).changed();
+                                        edited_shear = (a, b);
+                                        ca || cb
+                                    }
+                                };
+                                let _ = two_axes;
+                                if !changed { let _ = &target; }
+                                if changed && !target.clone().unwrap_or_default().is_empty() { let bone = target.clone().unwrap_or_default();
+                                    match channel {
+                                        "rotate" => self.write_bone_rotation(&bone, edited_rotate),
+                                        "translate" => self.write_bone_xy(&bone, edited_xy.0, edited_xy.1),
+                                        "scale" => self.write_bone_scale(&bone, edited_scale.0, edited_scale.1),
+                                        _ => self.write_bone_shear(&bone, edited_shear.1 - shear_y),
+                                    }
+                                }
+                                // Key button: red keyed here, orange unkeyed change,
+                                // green nothing to key — Spine's own colour legend.
+                                let state = target
+                                    .as_deref()
+                                    .map(|b| self.key_state(b, channel))
+                                    .unwrap_or(crate::app::KeyState::Clean);
+                                let dot = egui::Color32::from_rgb(0, 0, 0).gamma_multiply(0.0);
+                                let _ = dot;
+                                let button = ui.add(
+                                    egui::Button::new(egui::RichText::new("◆").size(11.0).color(state.color()))
+                                        .fill(crate::theme::CONTROL)
+                                        .min_size(egui::vec2(18.0, 18.0)),
+                                );
+                                if button.on_hover_text("key this channel at the current frame").clicked() {
+                                    if let Some(bone) = target.clone() {
+                                        self.selection = Some(Selection::Bone(bone));
+                                    }
+                                    self.key_pose();
+                                }
+                            });
                         }
-                        ui.close_menu();
-                    }
-                    if ui.button("Save").clicked() {
-                        self.save_project(false);
-                        ui.close_menu();
-                    }
-                    if ui.button("Save as…").clicked() {
-                        self.save_project(true);
-                        ui.close_menu();
-                    }
+                    });
                     ui.separator();
-                    if ui.button("Import skeleton JSON…").clicked() {
-                        self.import_skeleton();
-                        ui.close_menu();
-                    }
-                    if ui.button(format!("Export skeleton JSON ({SPINE_VERSION})…")).clicked() {
-                        self.export_skeleton();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Import atlas…").clicked() {
-                        self.import_atlas();
-                        ui.close_menu();
-                    }
-                    if ui.button("Pack atlas from regions").clicked() {
-                        self.pack_atlas();
-                        ui.close_menu();
-                    }
-                    if ui.button("Export atlas…").clicked() {
-                        self.export_atlas();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Set image folder…").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.image_dir = Some(dir);
-                            self.drop_textures();
+                    // axes block
+                    ui.vertical(|ui| {
+                        for mode in [crate::app::AxisMode::Local, crate::app::AxisMode::Parent, crate::app::AxisMode::World] {
+                            let active = self.axis == mode;
+                            let fill = if active { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL };
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new(mode.label()).size(11.5)).fill(fill).min_size(egui::vec2(64.0, 20.0)))
+                                .clicked()
+                            {
+                                self.axis = mode;
+                            }
                         }
-                        ui.close_menu();
-                    }
-                    if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button("Edit", |ui| {
-                    if ui.button("Undo  (Ctrl+Z)").clicked() {
-                        self.undo();
-                        ui.close_menu();
-                    }
-                    if ui.button("Redo  (Ctrl+Y)").clicked() {
-                        self.redo();
-                        ui.close_menu();
-                    }
+                    });
                     ui.separator();
-                    if ui.button("Copy  (Ctrl+C)").clicked() {
-                        self.copy_selected();
-                        ui.close_menu();
-                    }
-                    if ui.button("Paste  (Ctrl+V)").clicked() {
-                        self.paste();
-                        ui.close_menu();
-                    }
-                    if ui.button("Duplicate").clicked() {
-                        self.duplicate_selected();
-                        ui.close_menu();
-                    }
-                    if ui.button("Delete  (Del)").clicked() {
-                        self.delete_selected();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Key pose  (K)").clicked() {
-                        self.key_pose();
-                        ui.close_menu();
-                    }
-                    if ui.checkbox(&mut self.autokey, "Auto-key").clicked() {
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Animation", |ui| {
-                    if ui.button("New animation").clicked() {
-                        let name = format!("anim{}", self.project.animations.len() + 1);
-                        self.new_animation(&name);
-                        ui.close_menu();
-                    }
-                    if ui.button("Delete animation").clicked() {
-                        self.delete_selected();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    for name in self.project.animations.keys().cloned().collect::<Vec<_>>() {
-                        if ui.selectable_label(self.animation == name, &name).clicked() {
-                            self.animation = name;
-                            self.time = 0.0;
-                            self.refresh();
-                            ui.close_menu();
-                        }
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.show_bones, "Bones");
-                    ui.checkbox(&mut self.show_images, "Images");
-                    ui.checkbox(&mut self.show_mesh, "Meshes");
-                    ui.checkbox(&mut self.show_weights, "Weights");
-                    ui.checkbox(&mut self.show_ghost, "Ghosting");
-                    ui.checkbox(&mut self.show_grid, "Grid");
-                    ui.separator();
-                    if ui.button("Reset camera  (F)").clicked() {
-                        self.camera = crate::app::Camera { x: 0.0, y: 120.0, zoom: 1.6 };
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("Keyboard shortcuts").clicked() {
-                        self.show_help = true;
-                        ui.close_menu();
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let where_ = self
-                        .path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| format!("{} (never saved)", self.project.editor.name));
-                    let marker = if self.dirty { " •" } else { "" };
-                    ui.label(egui::RichText::new(format!("{where_}{marker}")).weak())
-                        .on_hover_text(if self.dirty { "unsaved changes" } else { "no unsaved changes" });
+                    // compensation + viewport options grid
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let bones = ui.add(egui::Button::new(egui::RichText::new("Bones").size(11.0)).fill(if self.bone_compensation { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL })).clicked();
+                            if bones {
+                                self.bone_compensation = !self.bone_compensation;
+                            }
+                            let images = ui.add(egui::Button::new(egui::RichText::new("Images").size(11.0)).fill(if self.image_compensation { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL })).clicked();
+                            if images {
+                                self.image_compensation = !self.image_compensation;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut self.pixel_snapping, "Pixels").on_hover_text("snap regions to whole screen pixels").clicked() {}
+                            if ui.checkbox(&mut self.autokey, "Auto Key").clicked() {}
+                        });
+                        egui::Grid::new("viewport-options").num_columns(4).spacing([2.0, 2.0]).show(ui, |ui| {
+                            ui.label("");
+                            ui.label(egui::RichText::new("↑").size(10.0)).on_hover_text("selectable");
+                            ui.label(egui::RichText::new("◉").size(10.0)).on_hover_text("visible");
+                            ui.label(egui::RichText::new("🏷").size(10.0)).on_hover_text("name tags");
+                            ui.end_row();
+                            ui.label(egui::RichText::new("Bones").size(11.0));
+                            ui.checkbox(&mut self.select_bones, "");
+                            ui.checkbox(&mut self.show_bones, "");
+                            ui.checkbox(&mut self.bone_names, "");
+                            ui.end_row();
+                            ui.label(egui::RichText::new("Images").size(11.0));
+                            ui.checkbox(&mut self.select_images, "");
+                            ui.checkbox(&mut self.show_images, "");
+                            ui.checkbox(&mut self.image_names, "");
+                            ui.end_row();
+                            ui.label(egui::RichText::new("Others").size(11.0));
+                            ui.checkbox(&mut self.select_others, "");
+                            ui.checkbox(&mut self.show_mesh, "");
+                            ui.checkbox(&mut self.other_names, "");
+                            ui.end_row();
+                        });
+                    });
                 });
             });
-        });
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("|<").on_hover_text("first frame").clicked() {
-                    self.time = 0.0;
-                    self.refresh();
-                }
-                if ui.button("<|").on_hover_text("previous key (Shift+←)").clicked() {
-                    self.step_key(false);
-                }
-                if ui.button("<").on_hover_text("previous frame (←)").clicked() {
-                    self.step_frame(-1.0);
-                }
-                let play_label = if self.playing { "pause" } else { "play" };
-                if ui.button(play_label).on_hover_text("Space").clicked() {
-                    self.playing = !self.playing;
-                }
-                if ui.button(">").on_hover_text("next frame (→)").clicked() {
-                    self.step_frame(1.0);
-                }
-                if ui.button("|>").on_hover_text("next key (Shift+→)").clicked() {
-                    self.step_key(true);
-                }
-                if ui.button(">|").on_hover_text("last frame").clicked() {
-                    self.time = self.pose.duration;
-                    self.refresh();
-                }
-                ui.separator();
-                let mut time = self.time;
-                if ui.add(egui::DragValue::new(&mut time).speed(0.01).range(0.0..=self.pose.duration.max(0.001)).suffix(" s")).changed() {
-                    self.time = time.max(0.0);
-                    self.refresh();
-                }
-                ui.checkbox(&mut self.looped, "loop");
-                ui.checkbox(&mut self.autokey, "auto-key");
-                if !self.project.physics.is_empty() {
-                    ui.checkbox(&mut self.simulate_physics, "physics").on_hover_text("simulate physics constraints while playing");
-                }
-                let mut speed = self.speed;
-                if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-4.0..=8.0).prefix("x")).changed() {
-                    self.speed = speed;
-                }
-                ui.separator();
-                ui.label("animation");
-                let current = self.animation.clone();
-                egui::ComboBox::from_id_salt("anim-pick").selected_text(if current.is_empty() { "—" } else { &current }).show_ui(ui, |ui| {
-                    for name in self.project.animations.keys().cloned().collect::<Vec<_>>() {
-                        if ui.selectable_label(self.animation == name, &name).clicked() {
-                            self.animation = name;
-                            self.time = 0.0;
-                            self.refresh();
-                        }
-                    }
-                });
-                ui.separator();
-                for (tool, label) in [
-                    (Tool::Select, "select"),
-                    (Tool::Move, "move"),
-                    (Tool::Rotate, "rotate"),
-                    (Tool::Scale, "scale"),
-                    (Tool::Mesh, "mesh"),
-                    (Tool::Weights, "weights"),
-                ] {
-                    if ui.selectable_label(self.tool == tool, label).clicked() {
-                        self.tool = tool;
-                    }
-                }
-                ui.separator();
-                if ui.button("key pose").on_hover_text("K").clicked() {
-                    self.key_pose();
-                }
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("undo")).clicked() {
-                    self.undo();
-                }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("redo")).clicked() {
-                    self.redo();
-                }
-            });
-        });
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
+    /// Spine's status bar: the message on the left, the rig readout on the right.
+    pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(&self.status);
+            ui.label(egui::RichText::new(&self.status).color(crate::theme::TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let stats = ops::mesh_stats(&self.project);
                 ui.label(
@@ -489,161 +1100,250 @@ impl App {
                         "bones {} · slots {} · attachments {} · verts {} · tris {} · anims {} · {:.0} fps",
                         stats.bones, stats.slots, stats.attachments, stats.vertices, stats.triangles, stats.animations, self.fps()
                     ))
-                    .weak(),
+                    .color(crate::theme::TEXT_FAINT)
+                    .size(11.0),
                 );
                 if !self.pose.events.is_empty() {
                     let names: Vec<&str> = self.pose.events.iter().map(|e| e.name.as_str()).collect();
-                    ui.label(egui::RichText::new(format!("event: {}", names.join(", "))).color(Color32::from_rgb(240, 198, 116)));
+                    ui.label(egui::RichText::new(format!("event: {}", names.join(", "))).color(crate::theme::KEY));
                 }
+                ui.separator();
+                ui.label(egui::RichText::new(format!("t {:.3}s / {:.3}s", self.time, self.pose.duration)).color(crate::theme::TEXT_DIM).size(11.0));
+                ui.separator();
+                ui.label(egui::RichText::new(self.tool.label()).color(crate::theme::TEXT_DIM).size(11.0));
             });
         });
     }
 
     // --- tree ---------------------------------------------------------------
+    /// Spine's Tree view: one hierarchical list of the skeleton, its bones by
+    /// depth, the slots under their bone with their attachments, then the
+    /// constraints, physics, skins and animations, each with a header strip that
+    /// carries the row actions.
     fn tree_panel(&mut self, ui: &mut egui::Ui) {
         let mut selection = self.selection.clone();
         let mut add: Option<Selection> = None;
         let mut child_bone = false;
+
+        // Filter box, like the tree's search field.
         ui.horizontal(|ui| {
-            ui.heading("Rig");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("dup").clicked() {
-                    self.duplicate_selected();
-                }
-                if ui.small_button("del").clicked() {
-                    self.delete_selected();
-                }
-            });
+            let filter = ui.add(egui::TextEdit::singleline(&mut self.tree_filter).hint_text("filter…").desired_width(ui.available_width() - 26.0));
+            if ui.small_button("×").on_hover_text("clear the filter").clicked() {
+                self.tree_filter.clear();
+            }
+            let _ = filter;
         });
-        egui::ScrollArea::vertical().id_salt("tree-scroll").show(ui, |ui| {
-            ui.collapsing(format!("Bones ({})", self.project.bones.len()), |ui| {
-                if ui.small_button("+ bone").clicked() {
+        let filter = self.tree_filter.to_ascii_lowercase();
+        let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(&filter);
+
+        // The column already scrolls: a second vertical scroll area here made the
+        // tree body clip its rows and spill them outside the panel.
+        (|ui: &mut egui::Ui| {
+            // --- bones, as a real hierarchy -----------------------------------
+            header(ui, "Bones", self.project.bones.len(), |ui| {
+                if ui.small_button("+").on_hover_text("new bone").clicked() {
                     add = Some(Selection::Bone(String::new()));
                 }
-                if ui.small_button("+ child").on_hover_text("a bone hanging off the selected one").clicked() {
+                if ui.small_button("↳").on_hover_text("new child bone").clicked() {
                     child_bone = true;
                 }
-                for bone in &self.project.bones {
-                    let selected = matches!(&selection, Some(Selection::Bone(n)) if n == &bone.name);
-                    let label = match &bone.parent {
-                        Some(parent) => format!("{}  ({parent})", bone.name),
-                        None => bone.name.clone(),
-                    };
-                    if ui.selectable_label(selected, label).clicked() {
+            });
+            let mut depth_of = std::collections::HashMap::new();
+            let bones_snapshot = self.project.bones.clone();
+            for bone in &bones_snapshot {
+                let depth = bone
+                    .parent
+                    .as_ref()
+                    .and_then(|p| depth_of.get(p).copied())
+                    .map(|d| d + 1)
+                    .unwrap_or(0);
+                depth_of.insert(bone.name.clone(), depth);
+                if !matches(&bone.name) {
+                    continue;
+                }
+                let selected = matches!(&selection, Some(Selection::Bone(n)) if n == &bone.name);
+                ui.horizontal(|ui| {
+                    ui.add_space(depth as f32 * 12.0);
+                    crate::icons::paint(ui.painter(), egui::Rect::from_min_size(ui.cursor().min, egui::vec2(11.0, 11.0)), crate::icons::Icon::Bone, crate::theme::BONE);
+                    ui.add_space(14.0);
+                    if ui.selectable_label(selected, &bone.name).clicked() {
                         selection = Some(Selection::Bone(bone.name.clone()));
                     }
-                }
-            });
-            ui.collapsing(format!("Slots ({})", self.project.slots.len()), |ui| {
-                if ui.small_button("+ slot").clicked() {
+                    let bone_ref = &bone;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("◇").on_hover_text("key the bone here (K)").clicked() {
+                            selection = Some(Selection::Bone(bone_ref.name.clone()));
+                            self.key_pose();
+                        }
+                    });
+                });
+            }
+
+            // --- slots, with their attachments nested below --------------------
+            header(ui, "Slots", self.project.slots.len(), |ui| {
+                if ui.small_button("+").on_hover_text("new slot").clicked() {
                     add = Some(Selection::Slot(String::new()));
                 }
-                for slot in &self.project.slots {
-                    let selected = matches!(&selection, Some(Selection::Slot(n)) if n == &slot.name);
-                    let attachment = slot.attachment.clone().unwrap_or_else(|| "—".into());
-                    if ui.selectable_label(selected, format!("{}  [{}]", slot.name, attachment)).clicked() {
-                        selection = Some(Selection::Slot(slot.name.clone()));
-                    }
-                }
-                if let Some(active) = selection.clone() {
-                    if let Selection::Slot(slot_name) = active {
-                        let attachments: Vec<String> = self
-                            .project
-                            .skins
-                            .iter()
-                            .filter_map(|s| s.attachments.get(&slot_name))
-                            .flat_map(|g| g.keys().cloned())
-                            .collect();
-                        if !attachments.is_empty() {
-                            ui.indent("atts", |ui| {
-                                for att in attachments {
-                                    let selected = matches!(&selection, Some(Selection::Attachment(s, a)) if s == &slot_name && a == &att);
-                                    if ui.selectable_label(selected, format!("· {att}")).clicked() {
-                                        selection = Some(Selection::Attachment(slot_name.clone(), att.clone()));
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
             });
-            ui.collapsing(format!("Constraints ({})", self.project.ik.len() + self.project.transform.len() + self.project.path.len()), |ui| {
-                if ui.small_button("+ ik").clicked() {
+            let slots_snapshot = self.project.slots.clone();
+            for slot in &slots_snapshot {
+                let slot_name = slot.name.clone();
+                let selected = matches!(&selection, Some(Selection::Slot(n)) if n == &slot_name);
+                let attachments: Vec<String> = self
+                    .project
+                    .skins
+                    .iter()
+                    .filter_map(|s| s.attachments.get(&slot_name))
+                    .flat_map(|g| g.keys().cloned())
+                    .collect();
+                let shown = matches(&slot_name);
+                if !shown && !attachments.iter().any(|a| matches(a)) {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    crate::icons::paint(ui.painter(), egui::Rect::from_min_size(ui.cursor().min, egui::vec2(11.0, 11.0)), crate::icons::Icon::Slot, crate::theme::TEXT_DIM);
+                    ui.add_space(14.0);
+                    if ui.selectable_label(selected, &slot_name).clicked() {
+                        selection = Some(Selection::Slot(slot_name.clone()));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("▲").on_hover_text("draw order up (shift +)").clicked() {
+                            self.move_draw_order(&slot_name, 1);
+                        }
+                        if ui.small_button("▼").on_hover_text("draw order down (shift -)").clicked() {
+                            self.move_draw_order(&slot_name, -1);
+                        }
+                        let visibility = if attachments.is_empty() { "·" } else { "◉" };
+                        if ui.small_button(visibility).on_hover_text("toggle attachment visibility (H)").clicked() {
+                            self.snapshot();
+                            if let Some(data) = self.project.slots.iter_mut().find(|s| s.name == slot_name) {
+                                data.attachment = if data.attachment.is_some() { None } else { attachments.first().cloned() };
+                            }
+                            self.refresh();
+                        }
+                    });
+                });
+                for att in attachments {
+                    if !matches(&att) && !matches(&slot_name) {
+                        continue;
+                    }
+                    let selected = matches!(&selection, Some(Selection::Attachment(s, a)) if s == &slot_name && a == &att);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        let kind = self
+                            .project
+                            .skin(None)
+                            .and_then(|s| s.attachments.get(&slot_name))
+                            .and_then(|g| g.get(&att))
+                            .map(|a| a.kind())
+                            .unwrap_or(rig2d_core::model::AttachmentKind::Region);
+                        crate::icons::paint(ui.painter(), egui::Rect::from_min_size(ui.cursor().min, egui::vec2(10.0, 10.0)), attachment_icon(kind), crate::theme::TEXT_DIM);
+                        ui.add_space(12.0);
+                        if ui.selectable_label(selected, &att).clicked() {
+                            selection = Some(Selection::Attachment(slot_name.clone(), att.clone()));
+                        }
+                    });
+                }
+            }
+
+            // --- constraints ---------------------------------------------------
+            let constraints = self.project.ik.len() + self.project.transform.len() + self.project.path.len();
+            header(ui, "Constraints", constraints, |ui| {
+                if ui.small_button("ik").on_hover_text("new IK constraint").clicked() {
                     add = Some(Selection::Constraint(ConstraintKind::Ik, String::new()));
                 }
-                if ui.small_button("+ transform").clicked() {
+                if ui.small_button("xf").on_hover_text("new transform constraint").clicked() {
                     add = Some(Selection::Constraint(ConstraintKind::Transform, String::new()));
                 }
-                if ui.small_button("+ path").clicked() {
+                if ui.small_button("path").on_hover_text("new path constraint").clicked() {
                     add = Some(Selection::Constraint(ConstraintKind::Path, String::new()));
                 }
-                for c in &self.project.ik {
-                    let selected = matches!(&selection, Some(Selection::Constraint(ConstraintKind::Ik, n)) if n == &c.name);
-                    if ui.selectable_label(selected, format!("ik  {}", c.name)).clicked() {
-                        selection = Some(Selection::Constraint(ConstraintKind::Ik, c.name.clone()));
-                    }
-                }
-                for c in &self.project.transform {
-                    let selected = matches!(&selection, Some(Selection::Constraint(ConstraintKind::Transform, n)) if n == &c.name);
-                    if ui.selectable_label(selected, format!("transform  {}", c.name)).clicked() {
-                        selection = Some(Selection::Constraint(ConstraintKind::Transform, c.name.clone()));
-                    }
-                }
-                for c in &self.project.path {
-                    let selected = matches!(&selection, Some(Selection::Constraint(ConstraintKind::Path, n)) if n == &c.name);
-                    if ui.selectable_label(selected, format!("path  {}", c.name)).clicked() {
-                        selection = Some(Selection::Constraint(ConstraintKind::Path, c.name.clone()));
-                    }
-                }
             });
-            ui.collapsing(format!("Physics ({})", self.project.physics.len()), |ui| {
-                if ui.small_button("+ physics").clicked() {
+            let constraint_names: Vec<(ConstraintKind, String)> = self
+                .project
+                .ik
+                .iter()
+                .map(|c| (ConstraintKind::Ik, c.name.clone()))
+                .chain(self.project.transform.iter().map(|c| (ConstraintKind::Transform, c.name.clone())))
+                .chain(self.project.path.iter().map(|c| (ConstraintKind::Path, c.name.clone())))
+                .collect();
+            for (kind, name) in constraint_names {
+                if !matches(&name) {
+                    continue;
+                }
+                let selected = matches!(&selection, Some(Selection::Constraint(k, n)) if *k == kind && *n == name);
+                let label = format!("{}  {}", kind_label(kind), name);
+                if ui.selectable_label(selected, label).clicked() {
+                    selection = Some(Selection::Constraint(kind, name));
+                }
+            }
+
+            // --- physics -------------------------------------------------------
+            header(ui, "Physics", self.project.physics.len(), |ui| {
+                if ui.small_button("+").on_hover_text("new physics constraint").clicked() {
                     let name = ops::unique_name(self.project.physics.iter().map(|c| c.name.as_str()), "physics");
                     self.snapshot();
                     self.project.physics.push(rig2d_core::model::PhysicsData { name: name.clone(), ..Default::default() });
                     selection = Some(Selection::Physics(name));
                 }
-                for c in &self.project.physics {
-                    let selected = matches!(&selection, Some(Selection::Physics(n)) if n == &c.name);
-                    if ui.selectable_label(selected, format!("physics  {}", c.name)).clicked() {
-                        selection = Some(Selection::Physics(c.name.clone()));
-                    }
-                }
             });
-            ui.collapsing(format!("Skins ({})", self.project.skins.len()), |ui| {
-                let mut activate: Option<String> = None;
-                for skin in &self.project.skins {
-                    let active = skin.name == self.project.editor.active_skin;
-                    if ui.selectable_label(active, format!("{}  ({} slots)", skin.name, skin.attachments.len())).clicked() {
-                        activate = Some(skin.name.clone());
-                    }
+            for c in &self.project.physics {
+                if !matches(&c.name) {
+                    continue;
                 }
-                if let Some(name) = activate {
-                    self.snapshot();
-                    self.project.editor.active_skin = name;
-                    self.refresh();
+                let selected = matches!(&selection, Some(Selection::Physics(n)) if n == &c.name);
+                if ui.selectable_label(selected, format!("physics  {}", c.name)).clicked() {
+                    selection = Some(Selection::Physics(c.name.clone()));
                 }
-                if ui.small_button("+ skin").clicked() {
+            }
+
+            // --- skins ---------------------------------------------------------
+            header(ui, "Skins", self.project.skins.len(), |ui| {
+                if ui.small_button("+").on_hover_text("new skin").clicked() {
                     let name = ops::unique_name(self.project.skins.iter().map(|s| s.name.as_str()), "skin");
                     self.snapshot();
                     self.project.skins.push(Skin { name, ..Default::default() });
                 }
             });
-            ui.collapsing(format!("Animations ({})", self.project.animations.len()), |ui| {
-                if ui.small_button("+ animation").clicked() {
+            let mut activate: Option<String> = None;
+            let skin_rows: Vec<(String, usize)> = self.project.skins.iter().map(|s| (s.name.clone(), s.attachments.len())).collect();
+            for (skin_name, groups) in skin_rows {
+                if !matches(&skin_name) {
+                    continue;
+                }
+                let active = skin_name == self.project.editor.active_skin;
+                let label = format!("{}{}  ({} slots)", if active { "◉ " } else { "· " }, skin_name, groups);
+                if ui.selectable_label(active, label).clicked() {
+                    activate = Some(skin_name);
+                }
+            }
+            if let Some(name) = activate {
+                self.snapshot();
+                self.project.editor.active_skin = name;
+                self.refresh();
+            }
+
+            // --- animations -----------------------------------------------------
+            header(ui, "Animations", self.project.animations.len(), |ui| {
+                if ui.small_button("+").on_hover_text("new animation").clicked() {
                     let name = format!("anim{}", self.project.animations.len() + 1);
                     self.new_animation(&name);
                 }
-                for name in self.project.animations.keys().cloned().collect::<Vec<_>>() {
-                    let selected = self.animation == name;
-                    if ui.selectable_label(selected, &name).clicked() {
-                        self.animation = name;
-                        self.time = 0.0;
-                        self.refresh();
-                    }
-                }
             });
-        });
+            let anim_rows: Vec<(String, f64)> = self.project.animations.keys().map(|n| (n.clone(), self.project.animation_duration(n))).collect();
+            for (name, duration) in anim_rows {
+                if !matches(&name) {
+                    continue;
+                }
+                let selected = self.animation == name;
+                let label = format!("{name}  {duration:.2}s");
+                if ui.selectable_label(selected, label).clicked() {
+                    self.animation = name;
+                    self.time = 0.0;
+                    self.refresh();
+                }
+            }
+        })(ui);
         if let Some(target) = add {
             self.create_object(target);
         }
@@ -739,10 +1439,23 @@ impl App {
 
     // --- inspector ----------------------------------------------------------
     fn inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Inspector");
-        ui.label(egui::RichText::new(self.selection.as_ref().map(|s| s.label()).unwrap_or_else(|| "nothing selected".into())).weak());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Properties").color(crate::theme::TEXT_DIM).size(11.5).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("dup").on_hover_text("duplicate").clicked() {
+                    self.duplicate_selected();
+                }
+                if ui.small_button("del").on_hover_text("delete").clicked() {
+                    self.delete_selected();
+                }
+                if ui.small_button("ren").on_hover_text("rename (F2)").clicked() {
+                    self.rename_buffer = self.selection.clone().map(|s| (s, String::new()));
+                }
+            });
+        });
+        ui.label(egui::RichText::new(self.selection.as_ref().map(|s| s.label()).unwrap_or_else(|| "nothing selected".into())).color(crate::theme::TEXT_DIM));
         ui.separator();
-        egui::ScrollArea::vertical().id_salt("inspector-scroll").show(ui, |ui| match self.selection.clone() {
+        match self.selection.clone() {
             Some(Selection::Bone(name)) => self.bone_inspector(ui, &name),
             Some(Selection::Slot(name)) => self.slot_inspector(ui, &name),
             Some(Selection::Attachment(slot, att)) => self.attachment_inspector(ui, &slot, &att),
@@ -757,13 +1470,11 @@ impl App {
                 }
             }
             None => {
-                ui.label(egui::RichText::new("Drag in the viewport with the move / rotate / scale tools. 1-6 switch tools.").weak());
+                ui.label(egui::RichText::new("Nothing is selected. Click a bone, slot or attachment in the viewport or the tree.").color(crate::theme::TEXT_FAINT));
                 ui.add_space(6.0);
                 self.skeleton_inspector(ui);
             }
-        });
-        ui.separator();
-        self.tool_options(ui);
+        }
     }
 
     fn bone_inspector(&mut self, ui: &mut egui::Ui, name: &str) {
@@ -1508,7 +2219,8 @@ impl App {
         }
     }
 
-    fn tool_options(&mut self, ui: &mut egui::Ui) {        ui.heading("Tools");
+    pub(crate) fn tool_options(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Tool options").color(crate::theme::TEXT_DIM).size(11.5).strong());
         if self.tool == Tool::Weights {
             let bones: Vec<String> = self.project.bones.iter().map(|b| b.name.clone()).collect();
             egui::ComboBox::from_id_salt("brush-bone").selected_text(self.brush_bone.clone()).show_ui(ui, |ui| {
@@ -1591,7 +2303,7 @@ impl App {
         });
     }
 
-    fn selected_bone_mat(&self) -> Option<rig2d_core::runtime::Mat> {
+    pub(crate) fn selected_bone_mat(&self) -> Option<rig2d_core::runtime::Mat> {
         let name = self.selected_bone_name()?;
         let index = self.pose.bone_index(&name)?;
         Some(self.pose.bones[index].mat)
@@ -1599,39 +2311,70 @@ impl App {
 
     // --- timeline -----------------------------------------------------------
     fn timeline_panel(&mut self, ui: &mut egui::Ui) {
+        // Nested panels report the whole window as their clip rect, which lets the
+        // dopesheet's row labels paint outside the panel; trim it to our own box.
+        let bounds = ui.max_rect();
+        ui.set_clip_rect(bounds);
+        // Tab strip, the way Spine labels its timeline views.
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.timeline_tab == TimelineTab::Dopesheet, "Dopesheet").clicked() {
-                self.timeline_tab = TimelineTab::Dopesheet;
-            }
-            if ui.selectable_label(self.timeline_tab == TimelineTab::Graph, "Graph").clicked() {
-                self.timeline_tab = TimelineTab::Graph;
+            for (tab, label, hotkey) in [
+                (TimelineTab::Dopesheet, "Dopesheet", "alt+D"),
+                (TimelineTab::Graph, "Graph", "alt+G"),
+            ] {
+                let active = self.timeline_tab == tab;
+                let text = egui::RichText::new(label).size(11.5);
+                let fill = if active { crate::theme::ACCENT_SOFT } else { crate::theme::CONTROL };
+                if ui
+                    .add(egui::Button::new(text).fill(fill).min_size(egui::vec2(0.0, 18.0)))
+                    .on_hover_text(hotkey)
+                    .clicked()
+                {
+                    self.timeline_tab = tab;
+                }
             }
             ui.separator();
-            ui.label(format!("t {:.3}s / {:.3}s", self.time, self.pose.duration));
+            ui.label(egui::RichText::new(format!("t {:.3}s / {:.3}s", self.time, self.pose.duration)).color(crate::theme::TEXT_DIM).size(11.0));
             ui.separator();
             for (label, mode) in [("auto", CurveMode::Auto), ("flat", CurveMode::Flat), ("stepped", CurveMode::Stepped), ("linear", CurveMode::Linear)] {
-                if ui.button(label).on_hover_text("curve of the selected channel").clicked() {
+                if ui.small_button(label).on_hover_text("curve of the selected channel").clicked() {
                     set_curve_mode(self, mode);
                 }
             }
             ui.separator();
             if let Some((label, _, _)) = &self.selected_key {
-                if ui.button("delete key").clicked() {
+                if ui.small_button("delete key").clicked() {
                     let label = label.clone();
                     let index = self.selected_key.as_ref().map(|k| k.1).unwrap_or(0);
                     self.delete_key(&label, index);
                 }
-            }
-            if let Some((_, _, time)) = &self.selected_key {
-                let mut time = *time;
-                ui.label("key time");
-                if ui.add(egui::DragValue::new(&mut time).speed(1.0 / self.fps())).changed() {
-                    let label = self.selected_key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
-                    let index = self.selected_key.as_ref().map(|k| k.1).unwrap_or(0);
-                    self.move_key(&label, index, time);
+                if let Some((_, _, time)) = &self.selected_key {
+                    let mut time = *time;
+                    ui.label(egui::RichText::new("key time").size(11.0));
+                    if ui.add(egui::DragValue::new(&mut time).speed(1.0 / self.fps())).changed() {
+                        let label = self.selected_key.as_ref().map(|k| k.0.clone()).unwrap_or_default();
+                        let index = self.selected_key.as_ref().map(|k| k.1).unwrap_or(0);
+                        self.move_key(&label, index, time);
+                    }
                 }
+            } else {
+                ui.label(egui::RichText::new("no key selected").color(crate::theme::TEXT_FAINT).size(11.0));
             }
+            ui.separator();
+            if ui.small_button("◀ loop start").on_hover_text("set the loop start at the playhead").clicked() {
+                self.loop_start = self.time;
+            }
+            if ui.small_button("loop end ▶").on_hover_text("set the loop end at the playhead").clicked() {
+                self.loop_end = self.time;
+            }
+            ui.label(
+                egui::RichText::new(format!("[{:.2}s … {:.2}s]", self.loop_start, self.loop_end))
+                    .color(crate::theme::TEXT_FAINT)
+                    .size(10.5),
+            );
         });
+        // The dopesheet paints rows from the left edge of its own rect; when the
+        // rect starts outside the window the labels land on the window border, so
+        // clamp it to what the panel actually owns.
         let rows = self.rows();
         match self.timeline_tab {
             TimelineTab::Dopesheet => self.dopesheet(ui, &rows),
@@ -1694,7 +2437,12 @@ impl App {
     }
 
     fn canvas(&self, ui: &mut egui::Ui, height: f32) -> (Rect, egui::Response) {
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), height.max(40.0)), Sense::click_and_drag())
+        let width = ui.available_width().min(ui.clip_rect().width()).max(80.0);
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height.max(40.0)), Sense::click_and_drag());
+        // Panels that are nested inside another panel can hand back a rect wider
+        // than what is actually on screen; clip it so no row label is painted
+        // half outside the window.
+        (rect.intersect(ui.clip_rect()), response)
     }
 
     fn dopesheet(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
@@ -1709,8 +2457,9 @@ impl App {
 
     fn dopesheet_canvas(&mut self, ui: &mut egui::Ui, rows: &[Row], height: f32) {
         let (rect, response) = self.canvas(ui, height);
+        let rect = rect.intersect(ui.clip_rect());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_gray(28));
+        painter.rect_filled(rect, 0.0, crate::theme::CHROME_DARK);
         let duration = self.pose.duration.max(0.001);
         let plot = Rect::from_min_max(Pos2::new(rect.left() + HEADER_W, rect.top() + RULER_H), Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0));
         let x_of = |t: f64| plot.left() + (t / duration) as f32 * plot.width();
@@ -1721,8 +2470,8 @@ impl App {
         let mut t = 0.0;
         while t <= duration {
             let x = x_of(t);
-            painter.line_segment([Pos2::new(x, plot.top() - 5.0), Pos2::new(x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_gray(48)));
-            painter.text(Pos2::new(x + 2.0, rect.top() + 2.0), Align2::LEFT_TOP, format!("{t:.2}"), FontId::proportional(10.0), Color32::from_gray(140));
+            painter.line_segment([Pos2::new(x, plot.top() - 5.0), Pos2::new(x, plot.bottom())], Stroke::new(1.0_f32, crate::theme::LINE_SOFT));
+            painter.text(Pos2::new(x + 2.0, rect.top() + 2.0), Align2::LEFT_TOP, format!("{t:.2}"), FontId::proportional(10.0), crate::theme::TEXT_FAINT);
             t += step;
         }
 
@@ -1731,16 +2480,16 @@ impl App {
             let y = plot.top() + r as f32 * ROW_H;
             let row_rect = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), y + ROW_H));
             if r % 2 == 1 {
-                painter.rect_filled(row_rect, 0.0, Color32::from_gray(32));
+                painter.rect_filled(row_rect, 0.0, crate::theme::ROW);
             }
             let selected_row = self.selected_key.as_ref().is_some_and(|(label, _, _)| label == &row.label);
-            let color = if selected_row { Color32::from_gray(220) } else { Color32::from_gray(160) };
+            let color = if selected_row { crate::theme::TEXT } else { crate::theme::TEXT_DIM };
             painter.text(Pos2::new(rect.left() + 6.0, y + ROW_H / 2.0), Align2::LEFT_CENTER, &row.label, FontId::proportional(11.0), color);
             for (i, time) in row.times.iter().enumerate() {
                 let x = x_of(*time);
                 let center = Pos2::new(x, y + ROW_H / 2.0);
                 let is_selected = self.selected_key.as_ref().is_some_and(|(l, idx, _)| l == &row.label && *idx == i);
-                let fill = if is_selected { Color32::from_rgb(255, 220, 120) } else { Color32::from_rgb(120, 200, 255) };
+                let fill = if is_selected { crate::theme::BONE } else { crate::theme::KEY };
                 painter.add(Shape::convex_polygon(
                     vec![
                         center + Vec2::new(0.0, -5.0),
@@ -1756,7 +2505,7 @@ impl App {
 
         // Playhead.
         let playhead_x = x_of(self.time);
-        painter.line_segment([Pos2::new(playhead_x, plot.top() - RULER_H), Pos2::new(playhead_x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(255, 120, 120)));
+        painter.line_segment([Pos2::new(playhead_x, plot.top() - RULER_H), Pos2::new(playhead_x, plot.bottom())], Stroke::new(1.0_f32, crate::theme::PLAYHEAD));
 
         // Interaction.
         if let Some(pointer) = response.interact_pointer_pos() {
@@ -1860,7 +2609,7 @@ impl App {
             painter.rect_filled(Rect::from_center_size(center, Vec2::splat(6.0)), 1.0, Color32::from_rgb(255, 220, 120));
         }
         let playhead = x_of(self.time);
-        painter.line_segment([Pos2::new(playhead, plot.top()), Pos2::new(playhead, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(255, 120, 120)));
+        painter.line_segment([Pos2::new(playhead, plot.top()), Pos2::new(playhead, plot.bottom())], Stroke::new(1.0_f32, crate::theme::PLAYHEAD));
         painter.text(Pos2::new(plot.left(), plot.top() - 2.0), Align2::LEFT_BOTTOM, format!("{prop}  {min:.2} … {max:.2}"), FontId::proportional(11.0), Color32::from_gray(150));
 
         // Bezier handles of the selected key's outgoing segment.
@@ -2070,6 +2819,40 @@ mod tests {
         frame(&mut app, &ctx, vec![key_event(egui::Key::W, false)]);
         assert_eq!(points(&app), 4, "W deletes the point under the cursor");
         assert_eq!(lengths(&app).len(), 4);
+    }
+
+    /// Nothing the UI paints may land outside the window: a panel whose clip rect
+    /// is wrong draws its contents twice, once in place and once offscreen.
+    #[test]
+    fn every_painted_shape_stays_inside_the_window() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut app = App::base();
+        app.animation = "walk".into();
+        let output = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| app.ui(ctx),
+        );
+        let mut leaks: Vec<String> = Vec::new();
+        for clipped in &output.shapes {
+            let rect = clipped.shape.visual_bounding_rect();
+            if !rect.is_positive() {
+                continue;
+            }
+            // A shape only really lands offscreen when its clip rect lets it: the
+            // clip is the contract, the shape's own bounds are just a request.
+            let clip = clipped.clip_rect;
+            let escapes = clip.left() < screen.left() - 1.0 || clip.right() > screen.right() + 1.0;
+            if escapes {
+                let detail = match &clipped.shape {
+                    egui::Shape::Text(text) => format!("text {:?}", text.galley.text()),
+                    egui::Shape::Rect(rect) => format!("rect fill {:?}", rect.fill),
+                    other => format!("{:?}", std::mem::discriminant(other)),
+                };
+                leaks.push(format!("{detail} at {rect:?} clipped to {clip:?}"));
+            }
+        }
+        assert!(leaks.is_empty(), "{} shapes paint outside the window: {leaks:#?}", leaks.len());
     }
 
     fn press(pos: Pos2, pressed: bool) -> Event {

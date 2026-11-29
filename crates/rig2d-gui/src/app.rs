@@ -56,14 +56,220 @@ impl Selection {
     }
 }
 
+/// The tool in the viewport, mirroring Spine's tool set and its hotkeys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Select,
     Move,
     Rotate,
     Scale,
+    Shear,
+    Pose,
+    Create,
     Mesh,
     Weights,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 9] = [
+        Tool::Select,
+        Tool::Move,
+        Tool::Rotate,
+        Tool::Scale,
+        Tool::Shear,
+        Tool::Pose,
+        Tool::Create,
+        Tool::Mesh,
+        Tool::Weights,
+    ];
+
+    /// Label shown on the toolbar and in tooltips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Move => "Translate",
+            Tool::Rotate => "Rotate",
+            Tool::Scale => "Scale",
+            Tool::Shear => "Shear",
+            Tool::Pose => "Pose",
+            Tool::Create => "Create",
+            Tool::Mesh => "Mesh",
+            Tool::Weights => "Weights",
+        }
+    }
+
+    /// The hotkey that selects the tool, as printed in Spine's cheat sheet.
+    pub fn hotkey(self) -> &'static str {
+        match self {
+            Tool::Select => "1",
+            Tool::Move => "V",
+            Tool::Rotate => "C",
+            Tool::Scale => "X",
+            Tool::Shear => "Z",
+            Tool::Pose => "B",
+            Tool::Create => "N",
+            Tool::Mesh => "M",
+            Tool::Weights => "G",
+        }
+    }
+
+    /// Short hint shown in the viewport header.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "click to select, drag empty space to deselect",
+            Tool::Move => "drag a bone or attachment to translate it",
+            Tool::Rotate => "drag to rotate around the bone origin",
+            Tool::Scale => "drag to scale along the bone axis",
+            Tool::Shear => "drag to shear along the bone axis",
+            Tool::Pose => "drag to pose with a two-bone IK chain",
+            Tool::Create => "click to make a bone, drag to set its length",
+            Tool::Mesh => "drag vertices; Q adds, W deletes",
+            Tool::Weights => "paint bone weights on the mesh",
+        }
+    }
+}
+
+/// State of the key button next to a transform field: green when nothing is keyed
+/// at the current frame, orange while the value is unkeyed and changed, red when
+/// the channel has a key here (Spine's `r_keys_toolbar.png` legend).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyState {
+    Clean,
+    Changed,
+    Keyed,
+}
+
+impl KeyState {
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            KeyState::Clean => egui::Color32::from_rgb(110, 190, 120),
+            KeyState::Changed => egui::Color32::from_rgb(226, 150, 74),
+            KeyState::Keyed => egui::Color32::from_rgb(214, 84, 74),
+        }
+    }
+}
+
+/// Transform axis space, `Local` / `Parent` / `World` in Spine's tool options.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AxisMode {
+    Local,
+    Parent,
+    World,
+}
+
+impl AxisMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AxisMode::Local => "Local",
+            AxisMode::Parent => "Parent",
+            AxisMode::World => "World",
+        }
+    }
+}
+
+/// The tabs of the right-hand column, i.e. Spine's dockable views.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewPane {
+    Tree,
+    Weights,
+    MeshTools,
+    Skins,
+    SlotColor,
+    Outline,
+    Metrics,
+    Ghosting,
+    Animations,
+    Preview,
+    Playback,
+    Audio,
+}
+
+impl ViewPane {
+    pub const SETUP: [ViewPane; 5] = [ViewPane::Tree, ViewPane::Weights, ViewPane::MeshTools, ViewPane::Skins, ViewPane::Metrics];
+    pub const ANIMATE: [ViewPane; 10] = [
+        ViewPane::Tree,
+        ViewPane::Weights,
+        ViewPane::SlotColor,
+        ViewPane::Animations,
+        ViewPane::Preview,
+        ViewPane::Playback,
+        ViewPane::Audio,
+        ViewPane::Ghosting,
+        ViewPane::Outline,
+        ViewPane::Metrics,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewPane::Tree => "Tree",
+            ViewPane::Weights => "Weights",
+            ViewPane::MeshTools => "Mesh Tools",
+            ViewPane::Skins => "Skins",
+            ViewPane::SlotColor => "Slot Color",
+            ViewPane::Outline => "Outline",
+            ViewPane::Metrics => "Metrics",
+            ViewPane::Ghosting => "Ghosting",
+            ViewPane::Animations => "Animations",
+            ViewPane::Preview => "Preview",
+            ViewPane::Playback => "Playback",
+            ViewPane::Audio => "Audio",
+        }
+    }
+
+    pub fn hotkey(self) -> &'static str {
+        match self {
+            ViewPane::Tree => "alt+T",
+            ViewPane::Weights => "alt+W",
+            ViewPane::MeshTools => "alt+E",
+            ViewPane::Skins => "alt+K",
+            ViewPane::SlotColor => "alt+C",
+            ViewPane::Outline => "alt+O",
+            ViewPane::Metrics => "alt+M",
+            ViewPane::Ghosting => "alt+H",
+            ViewPane::Animations => "alt+A",
+            ViewPane::Preview => "alt+R",
+            ViewPane::Playback => "alt+P",
+            ViewPane::Audio => "alt+U",
+        }
+    }
+}
+
+/// Ghosting options, the values Spine's Ghosting view exposes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GhostSettings {
+    pub before: i32,
+    pub after: i32,
+    pub step: i32,
+    pub frames: bool,
+    pub keyframes: bool,
+    pub motion_vectors: bool,
+    pub threshold: f64,
+    pub anchor: bool,
+    pub on_top: bool,
+    pub loop_ghosts: bool,
+    pub selection_only: bool,
+    pub tint_before: [f32; 4],
+    pub tint_after: [f32; 4],
+}
+
+impl Default for GhostSettings {
+    fn default() -> Self {
+        Self {
+            before: 6,
+            after: 6,
+            step: 1,
+            frames: true,
+            keyframes: false,
+            motion_vectors: false,
+            threshold: 0.2,
+            anchor: true,
+            on_top: false,
+            loop_ghosts: true,
+            selection_only: false,
+            tint_before: [0.40, 0.85, 1.00, 0.55],
+            tint_after: [1.00, 0.45, 0.40, 0.55],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,10 +384,46 @@ pub struct App {
     pub last_title: String,
     /// The stored window size is clamped against the monitor once per session.
     pub size_checked: bool,
+    /// Setup pose versus animate mode — `ctrl+TAB` in Spine.
+    pub setup_mode: bool,
+    /// Axis space of the transform tools.
+    pub axis: AxisMode,
+    /// The tab currently showing in the right column.
+    pub pane: ViewPane,
+    /// Views the user closed, so the Views box can bring them back.
+    pub closed_panes: Vec<ViewPane>,
+    pub ghost: GhostSettings,
+    /// Loop range in seconds, `[` / `]` set the marks.
+    pub loop_start: f64,
+    pub loop_end: f64,
+    /// Ten stored selection slots, `ctrl+digit` stores, `digit` recalls.
+    pub selection_slots: [Option<Selection>; 10],
+    pub rename_buffer: Option<(Selection, String)>,
+    pub show_settings: bool,
+    pub show_packer: bool,
+    /// Number of the imported/exports performed with the same settings, for
+    /// File ▸ Repeat Last Export.
+    pub last_export: Option<(String, String)>,
+    /// Compensation and pixel-snapping toggles of the tool panel.
+    pub bone_compensation: bool,
+    pub image_compensation: bool,
+    pub pixel_snapping: bool,
+    /// Viewport-options grid: viewport rows selectable / visible / name tags.
+    pub select_bones: bool,
+    pub bone_names: bool,
+    pub select_images: bool,
+    pub image_names: bool,
+    pub select_others: bool,
+    pub other_names: bool,
+    /// The Spine look is installed once per egui context.
+    pub themed: bool,
+    /// Free-text filter of the tree view.
+    pub tree_filter: String,
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::install(&cc.egui_ctx);
         Self::with_settings(crate::settings::Settings::load())
     }
 
@@ -241,6 +483,29 @@ impl App {
             quit_prompt: false,
             last_title: String::new(),
             size_checked: false,
+            setup_mode: false,
+            axis: AxisMode::Parent,
+            pane: ViewPane::Tree,
+            closed_panes: Vec::new(),
+            ghost: GhostSettings::default(),
+            loop_start: 0.0,
+            loop_end: 0.0,
+            selection_slots: Default::default(),
+            rename_buffer: None,
+            show_settings: false,
+            show_packer: false,
+            last_export: None,
+            themed: false,
+            bone_compensation: false,
+            image_compensation: false,
+            pixel_snapping: false,
+            select_bones: true,
+            bone_names: false,
+            select_images: true,
+            image_names: false,
+            select_others: true,
+            other_names: false,
+            tree_filter: String::new(),
         };
         app.brush.bone = app.project.bones.first().map(|b| b.name.clone()).unwrap_or_default();
         app.brush_bone = app.brush.bone.clone();
@@ -464,7 +729,14 @@ impl App {
             self.selection = None;
         }
         if !self.project.animations.contains_key(&self.animation) {
-            self.animation = self.project.animations.keys().next().cloned().unwrap_or_default();
+            // Keep the animation the last session was looking at; Spine does the same.
+                        self.animation = self
+                            .settings
+                            .last_animation
+                            .clone()
+                            .filter(|a| self.project.animations.contains_key(a))
+                            .or_else(|| self.project.animations.keys().next().cloned())
+                            .unwrap_or_default();
         }
     }
 
@@ -881,7 +1153,14 @@ impl App {
                 self.redo.clear();
                 self.selection = None;
                 self.drop_textures();
-                self.animation = self.project.animations.keys().next().cloned().unwrap_or_default();
+                // Keep the animation the last session was looking at; Spine does the same.
+                        self.animation = self
+                            .settings
+                            .last_animation
+                            .clone()
+                            .filter(|a| self.project.animations.contains_key(a))
+                            .or_else(|| self.project.animations.keys().next().cloned())
+                            .unwrap_or_default();
                 self.time = 0.0;
                 self.prune_selection();
                 self.refresh();
@@ -899,6 +1178,64 @@ impl App {
             return false;
         };
         match extension.as_str() {
+            "skel" => {
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        self.status = format!("{}: {e}", path.display());
+                        return false;
+                    }
+                };
+                match rig2d_core::skel::read_skel(&bytes) {
+                    Ok(mut project) => {
+                        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "skeleton".into());
+                        project.normalize(&name);
+                        self.image_dir = resolve_image_dir(&project, path);
+                        // An exported skeleton always sits next to its atlas, so pick it
+                        // up here rather than making the user load it by hand.
+                        let mut atlas = None;
+                        if let Some(found) = sibling_atlas(path) {
+                            if let Ok(text) = std::fs::read_to_string(&found) {
+                                let parsed = rig2d_core::io::parse_atlas(&text);
+                                if !parsed.regions.is_empty() {
+                                    atlas = Some((parsed, found));
+                                }
+                            }
+                        }
+                        if let Some((parsed, found)) = atlas {
+                            project.editor.atlas = Some(parsed);
+                            self.settings.last_atlas = Some(found.display().to_string());
+                        }
+                        self.project = project;
+                        self.path = Some(path.to_path_buf());
+                        // Keep the animation the last session was looking at; Spine does the same.
+                        self.animation = self
+                            .settings
+                            .last_animation
+                            .clone()
+                            .filter(|a| self.project.animations.contains_key(a))
+                            .or_else(|| self.project.animations.keys().next().cloned())
+                            .unwrap_or_default();
+                        self.time = 0.0;
+                        self.selection = None;
+                        self.selected_key = None;
+                        self.undo.clear();
+                        self.redo.clear();
+                        self.dirty = false;
+                        self.physics.reset();
+                        self.drop_textures();
+                        self.refresh();
+                        self.frame_all();
+                        self.settings.remember(&path.display().to_string());
+                        self.status = format!("opened binary skeleton {}", path.display());
+                        true
+                    }
+                    Err(e) => {
+                        self.status = format!("{} is not a Spine binary skeleton: {e}", path.display());
+                        false
+                    }
+                }
+            }
             "json" => {
                 let text = match std::fs::read_to_string(path) {
                     Ok(text) => text,
@@ -911,9 +1248,32 @@ impl App {
                     Ok(mut project) => {
                         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "skeleton".into());
                         project.normalize(&name);
+                        self.image_dir = resolve_image_dir(&project, path);
+                        // An exported skeleton always sits next to its atlas, so pick it
+                        // up here rather than making the user load it by hand.
+                        let mut atlas = None;
+                        if let Some(found) = sibling_atlas(path) {
+                            if let Ok(text) = std::fs::read_to_string(&found) {
+                                let parsed = rig2d_core::io::parse_atlas(&text);
+                                if !parsed.regions.is_empty() {
+                                    atlas = Some((parsed, found));
+                                }
+                            }
+                        }
+                        if let Some((parsed, found)) = atlas {
+                            project.editor.atlas = Some(parsed);
+                            self.settings.last_atlas = Some(found.display().to_string());
+                        }
                         self.project = project;
                         self.path = Some(path.to_path_buf());
-                        self.animation = self.project.animations.keys().next().cloned().unwrap_or_default();
+                        // Keep the animation the last session was looking at; Spine does the same.
+                        self.animation = self
+                            .settings
+                            .last_animation
+                            .clone()
+                            .filter(|a| self.project.animations.contains_key(a))
+                            .or_else(|| self.project.animations.keys().next().cloned())
+                            .unwrap_or_default();
                         self.time = 0.0;
                         self.selection = None;
                         self.selected_key = None;
@@ -931,6 +1291,25 @@ impl App {
                         self.status = format!("{} is not a Spine JSON document: {e}", path.display());
                         false
                     }
+                }
+            }
+            // The `.spine` project container is a proprietary encrypted archive, so a
+            // dropped project is opened through the JSON skeleton exported next to
+            // it — the same file the runtimes consume.
+            "spine" => {
+                let sibling = path.with_extension("json");
+                if !sibling.is_file() {
+                    self.status = format!(
+                        "{}: the .spine project container is encrypted; export its JSON skeleton beside it to open it here",
+                        path.display()
+                    );
+                    return false;
+                }
+                if self.open_path(&sibling) {
+                    self.status = format!("opened {} through {}", path.display(), sibling.file_name().unwrap_or_default().to_string_lossy());
+                    true
+                } else {
+                    false
                 }
             }
             "atlas" => {
@@ -982,14 +1361,25 @@ impl App {
     }
 
     pub fn import_skeleton(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Spine JSON", &["json"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Spine skeleton", &["json", "skel"]).pick_file() else { return };
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("skel")) {
+            self.open_path(&path);
+            return;
+        }
         match Self::read(&path).and_then(|text| Project::from_json_str(&text).map_err(|e| e.to_string())) {
             Ok(mut project) => {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "skeleton".into());
                 project.normalize(&name);
                 self.snapshot();
                 self.project = project;
-                self.animation = self.project.animations.keys().next().cloned().unwrap_or_default();
+                // Keep the animation the last session was looking at; Spine does the same.
+                        self.animation = self
+                            .settings
+                            .last_animation
+                            .clone()
+                            .filter(|a| self.project.animations.contains_key(a))
+                            .or_else(|| self.project.animations.keys().next().cloned())
+                            .unwrap_or_default();
                 self.drop_textures();
                 self.refresh();
                 self.status = format!("imported {}", path.display());
@@ -1021,14 +1411,29 @@ impl App {
 
     pub fn export_skeleton(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Spine JSON skeleton", &["json"])
+            .add_filter("Spine JSON or binary skeleton", &["json", "skel"])
             .set_file_name(format!("{}.json", self.project.editor.name))
             .save_file()
         else {
             return;
         };
-        match self.project.to_skeleton_json(true, SPINE_VERSION).map_err(|e| e.to_string()).and_then(|t| Self::write(&path, &t)) {
-            Ok(()) => self.status = format!("exported {}", path.display()),
+        let binary = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("skel"));
+        let kind = if binary { "skel" } else { "skeleton" };
+        let result = if binary {
+            rig2d_core::skel::write_skel(&self.project)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+        } else {
+            self.project
+                .to_skeleton_json(true, SPINE_VERSION)
+                .map_err(|e| e.to_string())
+                .and_then(|t| Self::write(&path, &t))
+        };
+        match result {
+            Ok(()) => {
+                self.last_export = Some((kind.to_string(), path.display().to_string()));
+                self.status = format!("exported {}", path.display());
+            }
             Err(e) => self.status = format!("export failed: {e}"),
         }
     }
@@ -1094,6 +1499,172 @@ impl App {
             Err(e) => self.status = e,
         }
     }
+
+    /// Texture Unpacker: write one PNG per atlas region into a folder.
+    pub fn unpack_atlas(&mut self) {
+        let Some(atlas) = self.project.editor.atlas.clone() else {
+            self.status = "no atlas loaded — import or pack one first".into();
+            return;
+        };
+        let Some(dir) = rfd::FileDialog::new().set_directory(self.image_dir_or_project().unwrap_or_else(|| PathBuf::from("."))).pick_folder() else {
+            return;
+        };
+        let source = self.image_dir_or_project();
+        let mut written = 0;
+        let mut missing = 0;
+        for region in &atlas.regions {
+            let Some(page) = &region.page else { continue };
+            let Some(dir_of_pages) = source.as_ref() else { break };
+            let Ok(page_image) = image::open(dir_of_pages.join(page)) else {
+                missing += 1;
+                continue;
+            };
+            let rgba = page_image.to_rgba8();
+            let (w, h) = (region.w.round().max(1.0) as u32, region.h.round().max(1.0) as u32);
+            let (x, y) = (region.x.round().max(0.0) as u32, region.y.round().max(0.0) as u32);
+            if x + w > rgba.width() || y + h > rgba.height() {
+                missing += 1;
+                continue;
+            }
+            let mut out = image::RgbaImage::new(w, h);
+            for py in 0..h {
+                for px in 0..w {
+                    // Atlas y is measured from the top of the page.
+                    let (sx, sy) = (x + px, y + py);
+                    out.put_pixel(px, py, *rgba.get_pixel(sx.min(rgba.width() - 1), sy.min(rgba.height() - 1)));
+                }
+            }
+            if out.save(dir.join(format!("{}.png", region.name))).is_ok() {
+                written += 1;
+            }
+        }
+        self.status = if missing > 0 {
+            format!("unpacked {written} regions ({missing} skipped) into {}", dir.display())
+        } else {
+            format!("unpacked {written} regions into {}", dir.display())
+        };
+    }
+
+    /// File ▸ Repeat Last Export: run the shape of the last export again.
+    pub fn repeat_last_export(&mut self) {
+        match self.last_export.clone() {
+            Some((kind, path)) => {
+                let path = PathBuf::from(path);
+                let text = match kind.as_str() {
+                    "skeleton" => self.project.to_skeleton_json(true, SPINE_VERSION).map_err(|e| e.to_string()),
+                    "skel" => return match rig2d_core::skel::write_skel(&self.project)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => self.status = format!("re-exported {}", path.display()),
+                        Err(e) => self.status = format!("export failed: {e}"),
+                    },
+                    "project" => self.project.to_project_json(true).map_err(|e| e.to_string()),
+                    "atlas" => self.project.editor.atlas.as_ref().map(|a| io::write_atlas(a, &self.atlas_write)).ok_or_else(|| "no atlas".to_string()),
+                    other => Err(format!("{other} is not an export kind")),
+                };
+                match text.and_then(|text| Self::write(&path, &text).map_err(|e| e.to_string())) {
+                    Ok(()) => self.status = format!("re-exported {}", path.display()),
+                    Err(e) => self.status = format!("export failed: {e}"),
+                }
+            }
+            None => self.status = "nothing has been exported yet".into(),
+        }
+    }
+
+    /// Switch between the setup pose and animating, resetting the transport.
+    pub fn toggle_mode(&mut self) {
+        self.setup_mode = !self.setup_mode;
+        self.playing = false;
+        self.time = 0.0;
+        self.selection = None;
+        self.selected_key = None;
+        self.refresh();
+        self.status = if self.setup_mode { "setup mode".into() } else { "animate mode".into() };
+    }
+
+    /// Animation ▸ Setup Pose: drop the live pose back to the setup values.
+    pub fn restore_setup_pose(&mut self) {
+        self.snapshot();
+        self.playing = false;
+        self.time = 0.0;
+        self.physics.reset();
+        self.refresh();
+        self.status = "setup pose".into();
+    }
+
+    /// Animation ▸ Animation Clean Up: drop keys the animation does not need.
+    pub fn clean_up_animation(&mut self) {
+        self.snapshot();
+        let before: usize = self
+            .project
+            .animations
+            .get(&self.animation)
+            .map(|a| keys::animation_channels(a).iter().map(|c| c.keys.len()).sum())
+            .unwrap_or(0);
+        if let Some(anim) = self.project.animations.get_mut(&self.animation) {
+            let channels: Vec<(String, &'static str)> = keys::animation_channels(anim).into_iter().map(|c| (c.owner.clone(), c.channel)).collect();
+            let mut removed = 0;
+            for (owner, channel) in channels {
+                if let Some(mut handle) = keys::channel_keys_mut(anim, "bones", channel, &owner, None) {
+                    while handle.len() > 1 {
+                        if handle.delete(handle.len() - 1) {
+                            removed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.status = format!("clean up: dropped {removed} of {before} keys");
+        }
+        self.refresh();
+    }
+
+    /// Does `channel` have a key exactly at the current frame for this bone?
+    pub fn key_state(&self, bone: &str, channel: &str) -> KeyState {
+        let fps = keys::anim_fps(&self.project).max(1e-6);
+        let time = keys::quantize(self.time, fps);
+        let Some(anim) = self.project.animations.get(&self.animation) else { return KeyState::Clean };
+        let mut keyed_here = false;
+        let mut keyed_value: Option<f64> = None;
+        for c in keys::animation_channels(anim) {
+            if c.owner != bone || c.channel != channel {
+                continue;
+            }
+            for i in 0..c.keys.len() {
+                let (t, _) = (c.keys.time_at(i), ());
+                if (t - time).abs() >= 1e-6 {
+                    continue;
+                }
+                keyed_here = true;
+                keyed_value = c.keys.value_at(i, channel_prop(channel));
+            }
+        }
+        if !keyed_here {
+            return KeyState::Clean;
+        }
+        // A key exists here: red, unless the live value has been edited since.
+        let live = match channel {
+            "rotate" => self.bone_edit_values(bone).2,
+            "translate" => self.bone_edit_values(bone).0,
+            "scale" => self.bone_edit_values(bone).3,
+            _ => self.bone_edit_values(bone).3,
+        };
+        match keyed_value {
+            Some(keyed) if (keyed - live).abs() > 1e-4 => KeyState::Changed,
+            _ => KeyState::Keyed,
+        }
+    }
+
+    /// The bone the transform fields act on: the selection, else the first bone.
+    pub fn transform_target(&self) -> Option<String> {
+        match &self.selection {
+            Some(Selection::Bone(name)) => Some(name.clone()),
+            _ => self.project.bones.first().map(|b| b.name.clone()),
+        }
+    }
+
 }
 
 /// Bounding size of a mesh attachment, for packing.
@@ -1109,6 +1680,15 @@ fn mesh_extents(att: &AttachmentData) -> (f64, f64) {    let (Some(vertices), fa
         }
     }
     (w, h)
+}
+
+/// The property name a channel's first numeric axis is stored under.
+fn channel_prop(channel: &str) -> &'static str {
+    match channel {
+        "rotate" => "angle",
+        "shear" => "y",
+        _ => "x",
+    }
 }
 
 /// Colour helper used by the view and panels.
@@ -1402,3 +1982,62 @@ mod tests {
         assert_eq!(fresh.project.bones.len(), before, "empty clipboard is a no-op");
     }
 }
+
+/// Where a document's images live, resolved the way the document says.
+///
+/// `skeleton.images` is a path, often relative (`./images/`, `img/`), and may be
+/// absolute. When it is missing, or names a folder that is not there, the
+/// document's own folder is used so a plain export still finds its images.
+fn resolve_image_dir(project: &rig2d_core::Project, document: &std::path::Path) -> Option<std::path::PathBuf> {
+    let parent = document.parent().map(|p| p.to_path_buf());
+    let from_field = project
+        .skeleton
+        .images
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|text| {
+            // Spine writes either `/` separators or a full path; `Path` handles both
+            // on Windows and keeps a drive-qualified path intact.
+            let candidate = std::path::Path::new(text);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                parent.clone().unwrap_or_default().join(candidate)
+            };
+            resolved.is_dir().then_some(resolved)
+        });
+    from_field.or(parent)
+}
+
+/// The `.atlas` that belongs to a skeleton document, if one is beside it.
+///
+/// A skeleton does not name its atlas, so the convention is that the export puts
+/// both files in the same folder — usually sharing a stem (`spineboy.atlas` next to
+/// `spineboy-pro.json`), otherwise being the only atlas there.
+fn sibling_atlas(document: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = document.parent()?;
+    let stem = document.file_stem()?.to_string_lossy().to_string();
+    let direct = dir.join(format!("{stem}.atlas"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // `spineboy-pro.json` shares only a prefix with `spineboy.atlas`.
+    let prefix = stem.split('-').next().unwrap_or(&stem).to_string();
+    let by_prefix = dir.join(format!("{prefix}.atlas"));
+    if by_prefix.is_file() {
+        return Some(by_prefix);
+    }
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("atlas")))
+        .collect();
+    found.sort();
+    match found.len() {
+        1 => found.pop(),
+        _ => None,
+    }
+}
+
