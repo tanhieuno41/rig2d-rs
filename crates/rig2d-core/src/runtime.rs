@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::color::parse_color;
-use crate::curve::{eval_bool, eval_color, eval_deform, eval_f64, eval_name, eval_two_color, BoolProp, DeformProp, EventKey, F64Prop, NameKey, SlotOffset};
+use crate::curve::{eval_f64_default, eval_bool, eval_color, eval_deform, eval_f64, eval_name, eval_two_color, BoolProp, DeformProp, EventKey, F64Prop, NameKey, SlotOffset};
 use crate::model::{AttachmentData, AttachmentKind, Project};
 
 pub const RAD: f64 = std::f64::consts::PI / 180.0;
@@ -112,6 +112,46 @@ pub struct Bone {
     pub pose: Pose,
     pub mat: Mat,
     pub setup_world: Mat,
+    /// How the parent's world transform applies to this bone. A rig leans on this:
+    /// a foot tip that should stay level while the leg swings sets
+    /// `noRotationOrReflection`, and ignoring it tilts the whole foot.
+    pub inherit: Inherit,
+}
+
+/// The bone inheritance modes of the format. `normal` is the default; the others
+/// keep a bone's translation while dropping part of the parent's transform, which
+/// is what keeps feet flat and thrusters level under a rotating rig.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Inherit {
+    #[default]
+    Normal,
+    OnlyTranslation,
+    NoRotationOrReflection,
+    NoScale,
+    NoScaleOrReflection,
+}
+
+impl Inherit {
+    /// Parse the data's spelling, accepting the pre-4.0 boolean pair too.
+    pub fn from_data(data: &crate::model::BoneData) -> Self {
+        // 4.x: a single `inherit` string.
+        if let Some(text) = data.transform.as_deref() {
+            return match text {
+                "onlyTranslation" => Inherit::OnlyTranslation,
+                "noRotationOrReflection" => Inherit::NoRotationOrReflection,
+                "noScale" => Inherit::NoScale,
+                "noScaleOrReflection" => Inherit::NoScaleOrReflection,
+                _ => Inherit::Normal,
+            };
+        }
+        // 3.8: `inheritRotation` plus `inheritScale`.
+        match (data.inherit_rotation, data.inherit_scale) {
+            (Some(false), Some(false)) => Inherit::OnlyTranslation,
+            (Some(true), Some(false)) => Inherit::NoScaleOrReflection,
+            (Some(false), Some(true)) => Inherit::NoRotationOrReflection,
+            _ => Inherit::Normal,
+        }
+    }
 }
 
 impl Bone {
@@ -358,6 +398,7 @@ impl<'a> Skeleton<'a> {
                 pose: Pose::from_data(data),
                 mat: Mat::default(),
                 setup_world: Mat::default(),
+                inherit: Inherit::from_data(data),
             })
             .collect();
         let bone_by_name: HashMap<String, usize> =
@@ -612,10 +653,13 @@ impl<'a> Skeleton<'a> {
     }
 
     pub fn compute_world(&mut self, bone: usize) {
-        let (rotation, shear_x, shear_y, scale_x, scale_y, x, y) = {
-            let p = &self.bones[bone].pose;
-            (p.rotation, p.shear_x, p.shear_y, p.scale_x, p.scale_y, p.x, p.y)
-        };
+        let pose = self.bones[bone].pose;
+        self.compute_world_with(bone, pose);
+    }
+
+    /// Compute a bone's world matrix from an explicit pose, without storing it first.
+    pub fn compute_world_with(&mut self, bone: usize, pose: Pose) {
+        let Pose { rotation, shear_x, shear_y, scale_x, scale_y, x, y } = pose;
         let rot_y = (rotation + 90.0 + shear_y) * RAD;
         let rot_x = (rotation + shear_x) * RAD;
         let la = rot_x.cos() * scale_x;
@@ -623,19 +667,84 @@ impl<'a> Skeleton<'a> {
         let lc = rot_x.sin() * scale_x;
         let ld = rot_y.sin() * scale_y;
         let parent = self.bones[bone].parent;
-        let mat = match parent {
-            Some(pi) => {
-                let pm = self.bones[pi].mat;
+        let Some(pi) = parent else {
+            self.bones[bone].mat = Mat { a: la, b: lb, c: lc, d: ld, world_x: x, world_y: y };
+            return;
+        };
+        let pm = self.bones[pi].mat;
+        let world_x = pm.a * x + pm.b * y + pm.world_x;
+        let world_y = pm.c * x + pm.d * y + pm.world_y;
+        // The rotation and shear of the local matrix, before the parent is applied.
+        let (la, lb, lc, ld) = (la, lb, lc, ld);
+        let mat = match self.bones[bone].inherit {
+            Inherit::Normal => Mat {
+                a: pm.a * la + pm.b * lc,
+                b: pm.a * lb + pm.b * ld,
+                c: pm.c * la + pm.d * lc,
+                d: pm.c * lb + pm.d * ld,
+                world_x,
+                world_y,
+            },
+            // Keep the parent's translation only.
+            Inherit::OnlyTranslation => Mat { a: la, b: lb, c: lc, d: ld, world_x, world_y },
+            // Drop the parent's rotation and any reflection, keeping its scale
+            // magnitude; this is what holds a foot tip level while the leg swings.
+            Inherit::NoRotationOrReflection => {
+                let (pa, mut pb, pc, mut pd) = (pm.a, pm.b, pm.c, pm.d);
+                let s = pa * pa + pc * pc;
+                let prx;
+                if s > 0.0001 {
+                    let k = ((pa * pd - pb * pc) / s).abs();
+                    pb = pc * k;
+                    pd = pa * k;
+                    prx = pc.atan2(pa) * DEG;
+                } else {
+                    prx = 90.0 - pd.atan2(pb) * DEG;
+                }
+                let rx = (rotation + shear_x - prx) * RAD;
+                let ry = (rotation + shear_y - prx + 90.0) * RAD;
+                let (nla, nlb, nlc, nld) =
+                    (rx.cos() * scale_x, ry.cos() * scale_y, rx.sin() * scale_x, ry.sin() * scale_y);
                 Mat {
-                    a: pm.a * la + pm.b * lc,
-                    b: pm.a * lb + pm.b * ld,
-                    c: pm.c * la + pm.d * lc,
-                    d: pm.c * lb + pm.d * ld,
-                    world_x: pm.a * x + pm.b * y + pm.world_x,
-                    world_y: pm.c * x + pm.d * y + pm.world_y,
+                    a: pa * nla - pb * nlc,
+                    b: pa * nlb - pb * nld,
+                    c: pc * nla + pd * nlc,
+                    d: pc * nlb + pd * nld,
+                    world_x,
+                    world_y,
                 }
             }
-            None => Mat { a: la, b: lb, c: lc, d: ld, world_x: x, world_y: y },
+            // Drop the parent's scale, keeping its rotation.
+            mode @ (Inherit::NoScale | Inherit::NoScaleOrReflection) => {
+                let (pa, pb, pc, pd) = (pm.a, pm.b, pm.c, pm.d);
+                let r = rotation * RAD;
+                let (cos, sin) = (r.cos(), r.sin());
+                let (mut za, mut zc) = (pa * cos + pb * sin, pc * cos + pd * sin);
+                let mut s = (za * za + zc * zc).sqrt();
+                if s > 0.00001 {
+                    s = 1.0 / s;
+                }
+                za *= s;
+                zc *= s;
+                let mut s = (za * za + zc * zc).sqrt();
+                if mode == Inherit::NoScale {
+                    s = s.abs();
+                }
+                let r = std::f64::consts::FRAC_PI_2 + zc.atan2(za);
+                let (zb, zd) = (r.cos() * s, r.sin() * s);
+                let sxr = shear_x * RAD;
+                let syr = (90.0 + shear_y) * RAD;
+                let (sla, slb, slc, sld) =
+                    (sxr.cos() * scale_x, syr.cos() * scale_y, sxr.sin() * scale_x, syr.sin() * scale_y);
+                Mat {
+                    a: za * sla + zb * slc,
+                    b: za * slb + zb * sld,
+                    c: zc * sla + zd * slc,
+                    d: zc * slb + zd * sld,
+                    world_x,
+                    world_y,
+                }
+            }
         };
         self.bones[bone].mat = mat;
     }
@@ -940,118 +1049,679 @@ impl<'a> Skeleton<'a> {
         }
         let bend_positive = c.live.bend_positive.or(data.bend_positive).unwrap_or(true);
         let softness = clamp(c.live.softness.or(data.softness).unwrap_or(0.0), 0.0, 1.0);
-        let compress = c.live.compress.or(data.compress).unwrap_or(0.0);
-        let stretch = c.live.stretch.or(data.stretch).unwrap_or(0.0);
-
-        let (tw_x, tw_y) = (self.bones[target].mat.world_x, self.bones[target].mat.world_y);
-        let parent = self.bones[b1].parent;
-        let (lx, ly) = match parent {
-            Some(pi) => self.bones[pi].mat.inverse_point(tw_x, tw_y),
-            None => (tw_x, tw_y),
-        };
-        let (bx, by) = (self.bones[b1].pose.x, self.bones[b1].pose.y);
-        let (dx, dy) = (lx - bx, ly - by);
-        let ang = dy.atan2(dx);
-        let base = parent.map(|pi| self.bones[pi].mat.world_angle()).unwrap_or(0.0);
-        let shear_x = self.bones[b1].pose.shear_x;
+        let compress = c.live.compress.or(data.compress).unwrap_or(0.0) > 0.0;
+        let stretch = c.live.stretch.or(data.stretch).unwrap_or(0.0) > 0.0;
+        let uniform = data.uniform.unwrap_or(false);
+        let (tx, ty) = (self.bones[target].mat.world_x, self.bones[target].mat.world_y);
+        let bend = if bend_positive { 1.0 } else { -1.0 };
 
         match c.bones.get(1).copied() {
-            None => {
-                let want = ang - base - shear_x * RAD;
-                let cur = self.bones[b1].pose.rotation * RAD;
-                self.bones[b1].pose.rotation += shortest(want - cur) * DEG * mix;
-                self.update_from(b1);
-            }
-            Some(b2) => {
-                let l1 = self.bones[b1].length.abs().max(1e-3);
-                let l2 = self.bones[b2].length.abs().max(1e-3);
-                let min_d = ((l1 - l2).abs() * (1.0 - compress)).max(1e-4);
-                let max_d = ((l1 + l2) * (1.0 + stretch)).max(min_d + 1e-4);
-                let dist = clamp((dx * dx + dy * dy).sqrt().max(1e-4), min_d, max_d);
-                let a1 = clamp((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist), -1.0, 1.0).acos();
-                let a2 = clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2), -1.0, 1.0).acos();
-                let sign = if bend_positive { 1.0 } else { -1.0 };
-                let want1 = ang - sign * a1 - base - shear_x * RAD;
-                let want2 = sign * (std::f64::consts::PI - a2);
-                let cur1 = self.bones[b1].pose.rotation * RAD;
-                let cur2 = self.bones[b2].pose.rotation * RAD;
-                self.bones[b1].pose.rotation += shortest(want1 - cur1) * DEG * mix;
-                self.bones[b2].pose.rotation += shortest(want2 - cur2) * DEG * mix * (1.0 - softness);
-                self.update_from(b1);
-            }
+            None => self.ik_one_bone(b1, tx, ty, compress, stretch, uniform, mix),
+            Some(b2) => self.ik_two_bone(b1, b2, tx, ty, bend, stretch, uniform, softness, mix),
         }
     }
 
+    /// One-bone IK, ported from `IkConstraint.apply(Bone, ...)`.
+    fn ik_one_bone(&mut self, bone: usize, target_x: f64, target_y: f64, compress: bool, stretch: bool, uniform: bool, alpha: f64) {
+        let Some(p) = self.bones[bone].parent else { return };
+        let (pa, pb, pc, pd) = (self.bones[p].mat.a, self.bones[p].mat.b, self.bones[p].mat.c, self.bones[p].mat.d);
+        let ax = self.bones[bone].pose.x;
+        let ay = self.bones[bone].pose.y;
+        let mut rotation_ik = -self.bones[bone].pose.shear_x - self.bones[bone].pose.rotation;
+        let (mut tx, mut ty);
+        match self.bones[bone].inherit {
+            Inherit::OnlyTranslation => {
+                tx = target_x - self.bones[bone].mat.world_x;
+                ty = target_y - self.bones[bone].mat.world_y;
+            }
+            Inherit::NoRotationOrReflection => {
+                let s = ((pa * pd - pb * pc) / (pa * pa + pc * pc).max(0.0001)).abs();
+                let sa = pa;
+                let sc = pc;
+                let (npb, npd) = (-sc * s, sa * s);
+                rotation_ik += sc.atan2(sa) * DEG;
+                let x = target_x - self.bones[p].mat.world_x;
+                let y = target_y - self.bones[p].mat.world_y;
+                let d = pa * npd - npb * pc;
+                if d.abs() <= 0.0001 {
+                    tx = 0.0;
+                    ty = 0.0;
+                } else {
+                    tx = (x * npd - y * npb) / d - ax;
+                    ty = (y * pa - x * pc) / d - ay;
+                }
+            }
+            _ => {
+                let x = target_x - self.bones[p].mat.world_x;
+                let y = target_y - self.bones[p].mat.world_y;
+                let d = pa * pd - pb * pc;
+                if d.abs() <= 0.0001 {
+                    tx = 0.0;
+                    ty = 0.0;
+                } else {
+                    tx = (x * pd - y * pb) / d - ax;
+                    ty = (y * pa - x * pc) / d - ay;
+                }
+            }
+        }
+        rotation_ik += ty.atan2(tx) * DEG;
+        if self.bones[bone].pose.scale_x < 0.0 {
+            rotation_ik += 180.0;
+        }
+        rotation_ik = wrap180(rotation_ik);
+
+        let mut sx = self.bones[bone].pose.scale_x;
+        let mut sy = self.bones[bone].pose.scale_y;
+        if compress || stretch {
+            if matches!(self.bones[bone].inherit, Inherit::NoScale | Inherit::NoScaleOrReflection) {
+                tx = target_x - self.bones[bone].mat.world_x;
+                ty = target_y - self.bones[bone].mat.world_y;
+            }
+            let b = self.bones[bone].length * sx;
+            if b > 0.0001 {
+                let dd = tx * tx + ty * ty;
+                if (compress && dd < b * b) || (stretch && dd > b * b) {
+                    let s = (dd.sqrt() / b - 1.0) * alpha + 1.0;
+                    sx *= s;
+                    if uniform {
+                        sy *= s;
+                    }
+                }
+            }
+        }
+        let rotation = self.bones[bone].pose.rotation + rotation_ik * alpha;
+        self.bones[bone].pose.rotation = rotation;
+        self.bones[bone].pose.x = ax;
+        self.bones[bone].pose.y = ay;
+        self.bones[bone].pose.scale_x = sx;
+        self.bones[bone].pose.scale_y = sy;
+        self.update_from(bone);
+    }
+
+    /// Two-bone IK, ported from `IkConstraint.apply(Bone, Bone, ...)`.
+    ///
+    /// This is not the textbook triangle solve: the reference works in the
+    /// grandparent's space, folds a negative scale into `os1`/`os2`/`s2`, switches to
+    /// a quartic solve when the parent's scale is non-uniform, tapers with softness,
+    /// and zeroes the parent's shear. A simplified version lands the bones close but
+    /// not equal, which reads as a rig that slowly slides out of alignment.
+    #[allow(clippy::too_many_arguments)]
+    fn ik_two_bone(
+        &mut self,
+        parent: usize,
+        child: usize,
+        target_x: f64,
+        target_y: f64,
+        bend_dir: f64,
+        stretch: bool,
+        uniform: bool,
+        softness: f64,
+        alpha: f64,
+    ) {
+        if self.bones[parent].inherit != Inherit::Normal || self.bones[child].inherit != Inherit::Normal {
+            return;
+        }
+        let px = self.bones[parent].pose.x;
+        let py = self.bones[parent].pose.y;
+        let (mut psx, mut psy) = (self.bones[parent].pose.scale_x, self.bones[parent].pose.scale_y);
+        let (mut sx, mut sy) = (psx, psy);
+        let mut csx = self.bones[child].pose.scale_x;
+        let (os1, mut s2);
+        if psx < 0.0 {
+            psx = -psx;
+            os1 = 180.0;
+            s2 = -1.0;
+        } else {
+            os1 = 0.0;
+            s2 = 1.0;
+        }
+        if psy < 0.0 {
+            psy = -psy;
+            s2 = -s2;
+        }
+        let os2 = if csx < 0.0 {
+            csx = -csx;
+            180.0
+        } else {
+            0.0
+        };
+
+        let cx = self.bones[child].pose.x;
+        let (cwx, cwy, cy);
+        let (ba, bb, bc, bd) = (
+            self.bones[parent].mat.a,
+            self.bones[parent].mat.b,
+            self.bones[parent].mat.c,
+            self.bones[parent].mat.d,
+        );
+        let (bwx, bwy) = (self.bones[parent].mat.world_x, self.bones[parent].mat.world_y);
+        let u = (psx - psy).abs() <= 0.0001;
+        if !u || stretch {
+            cy = 0.0;
+            cwx = ba * cx + bwx;
+            cwy = bc * cx + bwy;
+        } else {
+            cy = self.bones[child].pose.y;
+            cwx = ba * cx + bb * cy + bwx;
+            cwy = bc * cx + bd * cy + bwy;
+        }
+
+        let Some(pp) = self.bones[parent].parent else { return };
+        let (ga, gb, gc, gd) = (
+            self.bones[pp].mat.a,
+            self.bones[pp].mat.b,
+            self.bones[pp].mat.c,
+            self.bones[pp].mat.d,
+        );
+        let (gwx, gwy) = (self.bones[pp].mat.world_x, self.bones[pp].mat.world_y);
+        let det = ga * gd - gb * gc;
+        let id = if det.abs() <= 0.0001 { 0.0 } else { 1.0 / det };
+        let mx = cwx - gwx;
+        let my = cwy - gwy;
+        let dx = (mx * gd - my * gb) * id - px;
+        let dy = (my * ga - mx * gc) * id - py;
+        let l1 = (dx * dx + dy * dy).sqrt();
+        let mut l2 = self.bones[child].length * csx;
+
+        if l1 < 0.0001 {
+            self.ik_one_bone(parent, target_x, target_y, false, stretch, false, alpha);
+            self.bones[child].pose.rotation = 0.0;
+            self.update_from(parent);
+            return;
+        }
+
+        let tx0 = target_x - gwx;
+        let ty0 = target_y - gwy;
+        let mut tx = (tx0 * gd - ty0 * gb) * id - px;
+        let mut ty = (ty0 * ga - tx0 * gc) * id - py;
+        let mut dd = tx * tx + ty * ty;
+
+        if softness != 0.0 {
+            let softness = softness * psx * (csx + 1.0) * 0.5;
+            let td = dd.sqrt();
+            let sd = td - l1 - l2 * psx + softness;
+            if sd > 0.0 {
+                let mut p = (1.0f64).min(sd / (softness * 2.0)) - 1.0;
+                p = (sd - softness * (1.0 - p * p)) / td;
+                tx -= p * tx;
+                ty -= p * ty;
+                dd = tx * tx + ty * ty;
+            }
+        }
+
+        let (mut a1, mut a2);
+        if u {
+            l2 *= psx;
+            let mut cos = (dd - l1 * l1 - l2 * l2) / (2.0 * l1 * l2);
+            if cos < -1.0 {
+                cos = -1.0;
+                a2 = std::f64::consts::PI * bend_dir;
+            } else if cos > 1.0 {
+                cos = 1.0;
+                a2 = 0.0;
+                if stretch {
+                    let k = (dd.sqrt() / (l1 + l2) - 1.0) * alpha + 1.0;
+                    sx *= k;
+                    if uniform {
+                        sy *= k;
+                    }
+                }
+            } else {
+                a2 = cos.acos() * bend_dir;
+            }
+            let a = l1 + l2 * cos;
+            let b = l2 * a2.sin();
+            a1 = (ty * a - tx * b).atan2(tx * a + ty * b);
+        } else {
+            let a = psx * l2;
+            let b = psy * l2;
+            let (aa, bb2) = (a * a, b * b);
+            let ta = ty.atan2(tx);
+            let cc = bb2 * l1 * l1 + aa * dd - aa * bb2;
+            let c1 = -2.0 * bb2 * l1;
+            let c2 = bb2 - aa;
+            let d = c1 * c1 - 4.0 * c2 * cc;
+            let mut solved = false;
+            a1 = 0.0;
+            a2 = 0.0;
+            if d >= 0.0 {
+                let mut q = d.sqrt();
+                if c1 < 0.0 {
+                    q = -q;
+                }
+                q = -(c1 + q) * 0.5;
+                let r0 = q / c2;
+                let r1 = cc / q;
+                let r = if r0.abs() < r1.abs() { r0 } else { r1 };
+                let rem = dd - r * r;
+                if rem >= 0.0 {
+                    let y = rem.sqrt() * bend_dir;
+                    a1 = ta - y.atan2(r);
+                    a2 = (y / psy).atan2((r - l1) / psx);
+                    solved = true;
+                }
+            }
+            if !solved {
+                let mut min_angle = std::f64::consts::PI;
+                let mut min_x = l1 - a;
+                let mut min_dist = min_x * min_x;
+                let mut min_y = 0.0;
+                let mut max_angle = 0.0;
+                let mut max_x = l1 + a;
+                let mut max_dist = max_x * max_x;
+                let mut max_y = 0.0;
+                let c = -a * l1 / (aa - bb2);
+                if (-1.0..=1.0).contains(&c) {
+                    let c = c.acos();
+                    let x = a * c.cos() + l1;
+                    let y = b * c.sin();
+                    let d = x * x + y * y;
+                    if d < min_dist {
+                        min_angle = c;
+                        min_dist = d;
+                        min_x = x;
+                        min_y = y;
+                    }
+                    if d > max_dist {
+                        max_angle = c;
+                        max_dist = d;
+                        max_x = x;
+                        max_y = y;
+                    }
+                }
+                if dd <= (min_dist + max_dist) * 0.5 {
+                    a1 = ta - (min_y * bend_dir).atan2(min_x);
+                    a2 = min_angle * bend_dir;
+                } else {
+                    a1 = ta - (max_y * bend_dir).atan2(max_x);
+                    a2 = max_angle * bend_dir;
+                }
+            }
+        }
+
+        // The child's local offset rotates the solution back into the parent's frame.
+        let os = cy.atan2(cx) * s2;
+        let rotation = self.bones[parent].pose.rotation;
+        let mut d1 = (a1 - os) * DEG + os1 - rotation;
+        d1 = wrap180(d1);
+        self.bones[parent].pose.rotation = rotation + d1 * alpha;
+        self.bones[parent].pose.x = px;
+        self.bones[parent].pose.y = py;
+        self.bones[parent].pose.scale_x = sx;
+        self.bones[parent].pose.scale_y = sy;
+        // The reference zeroes the parent's shear when IK owns the bone.
+        self.bones[parent].pose.shear_x = 0.0;
+        self.bones[parent].pose.shear_y = 0.0;
+        self.update_from(parent);
+
+        let rotation = self.bones[child].pose.rotation;
+        let mut d2 = ((a2 + os) * DEG - self.bones[child].pose.shear_x) * s2 + os2 - rotation;
+        d2 = wrap180(d2);
+        self.bones[child].pose.rotation = rotation + d2 * alpha;
+        self.bones[child].pose.x = cx;
+        self.bones[child].pose.y = cy;
+        self.update_from(child);
+    }
+
+    /// Transform constraint, ported from `TransformConstraint.update`.
+    ///
+    /// The reference edits the bone's **world matrix** and then recovers the local
+    /// pose with `updateAppliedTransform()`; it does not touch `rotation`/`x`/`y`
+    /// directly. Doing it in local space (as this used to) gives a different answer
+    /// whenever the parent has scale or shear, which is why a rig with IK plus a
+    /// transform constraint drifts apart.
     fn apply_transform(&mut self, seq: usize) {
         let c = self.constraints[seq].clone();
         let Some(target) = c.target else { return };
         let data = &self.project.transform[c.data_index];
-        let rotate_mix = c.live.rotate_mix.or(data.rotate_mix).unwrap_or(0.0);
-        let translate_mix = c.live.translate_mix.or(data.translate_mix).unwrap_or(0.0);
-        let scale_mix = c.live.scale_mix.or(data.scale_mix).unwrap_or(0.0);
-        let shear_mix = c.live.shear_mix.or(data.shear_mix).unwrap_or(0.0);
+        let mix_rotate = c.live.rotate_mix.or(data.rotate_mix).unwrap_or(0.0);
+        let mix_x = c.live.translate_mix.or(data.translate_mix).unwrap_or(0.0);
+        let mix_y = data.mix_y.unwrap_or(mix_x);
+        let mix_scale_x = c.live.scale_mix.or(data.scale_mix).unwrap_or(0.0);
+        let mix_scale_y = data.mix_scale_y.unwrap_or(mix_scale_x);
+        let mix_shear_y = c.live.shear_mix.or(data.shear_mix).unwrap_or(0.0);
+        if mix_rotate == 0.0
+            && mix_x == 0.0
+            && mix_y == 0.0
+            && mix_scale_x == 0.0
+            && mix_scale_y == 0.0
+            && mix_shear_y == 0.0
+        {
+            return;
+        }
         let relative = data.relative.unwrap_or(false);
         let local = data.local.unwrap_or(false);
-        let uniform = data.uniform.unwrap_or(false);
-        let add_rotation = c.live.rotation.or(data.rotation).unwrap_or(0.0) * RAD;
-
-        let t_angle = self.bones[target].mat.world_angle();
-        let t_setup_angle = self.bones[target].setup_world.world_angle();
-        let rot_delta = t_angle - t_setup_angle;
-        let want_angle = t_angle + add_rotation;
 
         for &b in &c.bones.clone() {
-            let parent = self.bones[b].parent;
-            let base = parent.map(|pi| self.bones[pi].mat.world_angle()).unwrap_or(0.0);
-            if rotate_mix > 0.0 {
+            if local {
                 if relative {
-                    self.bones[b].pose.rotation += rot_delta * DEG * rotate_mix;
+                    self.transform_relative_local(b, target, data, mix_rotate, mix_x, mix_y, mix_scale_x, mix_scale_y, mix_shear_y);
                 } else {
-                    let shear_x = self.bones[b].pose.shear_x;
-                    let cur = self.bones[b].pose.rotation * RAD;
-                    self.bones[b].pose.rotation += shortest(want_angle - base - shear_x * RAD - cur) * DEG * rotate_mix;
+                    self.transform_absolute_local(b, target, data, mix_rotate, mix_x, mix_y, mix_scale_x, mix_scale_y, mix_shear_y);
                 }
+            } else if relative {
+                self.transform_relative_world(b, target, data, mix_rotate, mix_x, mix_y, mix_scale_x, mix_scale_y, mix_shear_y);
+            } else {
+                self.transform_absolute_world(b, target, data, mix_rotate, mix_x, mix_y, mix_scale_x, mix_scale_y, mix_shear_y);
             }
-            if translate_mix > 0.0 {
-                if local {
-                    let (tx, ty) = (self.bones[target].pose.x, self.bones[target].pose.y);
-                    self.bones[b].pose.x = lerp(self.bones[b].pose.x, tx, translate_mix);
-                    self.bones[b].pose.y = lerp(self.bones[b].pose.y, ty, translate_mix);
-                } else {
-                    let (wx, wy) = (self.bones[target].mat.world_x, self.bones[target].mat.world_y);
-                    let (tx, ty) = match parent {
-                        Some(pi) => self.bones[pi].mat.inverse_point(wx, wy),
-                        None => (wx, wy),
-                    };
-                    self.bones[b].pose.x = lerp(self.bones[b].pose.x, tx, translate_mix);
-                    self.bones[b].pose.y = lerp(self.bones[b].pose.y, ty, translate_mix);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transform_absolute_world(
+        &mut self,
+        bone: usize,
+        target: usize,
+        data: &crate::model::TransformData,
+        mix_rotate: f64,
+        mix_x: f64,
+        mix_y: f64,
+        mix_scale_x: f64,
+        mix_scale_y: f64,
+        mix_shear_y: f64,
+    ) {
+        let (ta, tb, tc, td) = {
+            let m = &self.bones[target].mat;
+            (m.a, m.b, m.c, m.d)
+        };
+        // A reflected target flips the sign of the degree-based offsets.
+        let reflect = if ta * td - tb * tc > 0.0 { 1.0 } else { -1.0 };
+        let offset_rotation = data.rotation.unwrap_or(0.0) * reflect * RAD;
+        let offset_shear_y = data.shear_y.unwrap_or(0.0) * reflect * RAD;
+        let translate = mix_x != 0.0 || mix_y != 0.0;
+
+        let m = self.bones[bone].mat;
+        let (mut a, mut b, mut cc, mut d) = (m.a, m.b, m.c, m.d);
+        let (mut wx, mut wy) = (m.world_x, m.world_y);
+
+        if mix_rotate != 0.0 {
+            let mut r = tc.atan2(ta) - cc.atan2(a) + offset_rotation;
+            r = wrap_pi(r);
+            r *= mix_rotate;
+            let (sin, cos) = (r.sin(), r.cos());
+            let (na, nb) = (cos * a - sin * cc, cos * b - sin * d);
+            a = na;
+            b = nb;
+            cc = sin * a + cos * cc;
+            d = sin * b + cos * d;
+        }
+        if translate {
+            let (ox, oy) = (data.x.unwrap_or(0.0), data.y.unwrap_or(0.0));
+            let tx = ta * ox + tb * oy + self.bones[target].mat.world_x;
+            let ty = tc * ox + td * oy + self.bones[target].mat.world_y;
+            wx += (tx - wx) * mix_x;
+            wy += (ty - wy) * mix_y;
+        }
+        if mix_scale_x != 0.0 {
+            let s = (a * a + cc * cc).sqrt();
+            if s != 0.0 {
+                let k = (s + ((ta * ta + tc * tc).sqrt() - s + data.scale_x.unwrap_or(0.0)) * mix_scale_x) / s;
+                a *= k;
+                cc *= k;
+            }
+        }
+        if mix_scale_y != 0.0 {
+            let s = (b * b + d * d).sqrt();
+            if s != 0.0 {
+                let k = (s + ((tb * tb + td * td).sqrt() - s + data.scale_y.unwrap_or(0.0)) * mix_scale_y) / s;
+                b *= k;
+                d *= k;
+            }
+        }
+        if mix_shear_y > 0.0 {
+            let by = d.atan2(b);
+            let mut r = td.atan2(tb) - tc.atan2(ta) - (by - cc.atan2(a));
+            r = wrap_pi(r);
+            r = by + (r + offset_shear_y) * mix_shear_y;
+            let s = (b * b + d * d).sqrt();
+            b = r.cos() * s;
+            d = r.sin() * s;
+        }
+        self.bones[bone].mat = Mat { a, b, c: cc, d, world_x: wx, world_y: wy };
+        self.update_applied_transform(bone);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transform_relative_world(
+        &mut self,
+        bone: usize,
+        target: usize,
+        data: &crate::model::TransformData,
+        mix_rotate: f64,
+        mix_x: f64,
+        mix_y: f64,
+        mix_scale_x: f64,
+        mix_scale_y: f64,
+        mix_shear_y: f64,
+    ) {
+        let (ta, tb, tc, td) = {
+            let m = &self.bones[target].mat;
+            (m.a, m.b, m.c, m.d)
+        };
+        let reflect = if ta * td - tb * tc > 0.0 { 1.0 } else { -1.0 };
+        let offset_rotation = data.rotation.unwrap_or(0.0) * reflect * RAD;
+        let offset_shear_y = data.shear_y.unwrap_or(0.0) * reflect * RAD;
+        let translate = mix_x != 0.0 || mix_y != 0.0;
+
+        let m = self.bones[bone].mat;
+        let (mut a, mut b, mut cc, mut d) = (m.a, m.b, m.c, m.d);
+        let (mut wx, mut wy) = (m.world_x, m.world_y);
+
+        if mix_rotate != 0.0 {
+            let mut r = tc.atan2(ta) + offset_rotation;
+            r = wrap_pi(r);
+            r *= mix_rotate;
+            let (sin, cos) = (r.sin(), r.cos());
+            let (na, nb) = (cos * a - sin * cc, cos * b - sin * d);
+            a = na;
+            b = nb;
+            cc = sin * a + cos * cc;
+            d = sin * b + cos * d;
+        }
+        if translate {
+            let (ox, oy) = (data.x.unwrap_or(0.0), data.y.unwrap_or(0.0));
+            let tx = ta * ox + tb * oy + self.bones[target].mat.world_x;
+            let ty = tc * ox + td * oy + self.bones[target].mat.world_y;
+            wx += tx * mix_x;
+            wy += ty * mix_y;
+        }
+        if mix_scale_x != 0.0 {
+            let k = ((ta * ta + tc * tc).sqrt() - 1.0 + data.scale_x.unwrap_or(0.0)) * mix_scale_x + 1.0;
+            a *= k;
+            cc *= k;
+        }
+        if mix_scale_y != 0.0 {
+            let k = ((tb * tb + td * td).sqrt() - 1.0 + data.scale_y.unwrap_or(0.0)) * mix_scale_y + 1.0;
+            b *= k;
+            d *= k;
+        }
+        if mix_shear_y > 0.0 {
+            let mut r = td.atan2(tb) - tc.atan2(ta);
+            r = wrap_pi(r);
+            let by = d.atan2(b);
+            r = by + (r - std::f64::consts::FRAC_PI_2 + offset_shear_y) * mix_shear_y;
+            let s = (b * b + d * d).sqrt();
+            b = r.cos() * s;
+            d = r.sin() * s;
+        }
+        self.bones[bone].mat = Mat { a, b, c: cc, d, world_x: wx, world_y: wy };
+        self.update_applied_transform(bone);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transform_absolute_local(
+        &mut self,
+        bone: usize,
+        target: usize,
+        data: &crate::model::TransformData,
+        mix_rotate: f64,
+        mix_x: f64,
+        mix_y: f64,
+        mix_scale_x: f64,
+        mix_scale_y: f64,
+        mix_shear_y: f64,
+    ) {
+        let (t_rot, t_x, t_y, t_sx, t_sy, t_shy) = {
+            let p = self.bones[target].pose;
+            (p.rotation, p.x, p.y, p.scale_x, p.scale_y, p.shear_y)
+        };
+        let p = self.bones[bone].pose;
+        let mut rotation = p.rotation;
+        if mix_rotate != 0.0 {
+            rotation += (t_rot - rotation + data.rotation.unwrap_or(0.0)) * mix_rotate;
+        }
+        let mut x = p.x;
+        let mut y = p.y;
+        x += (t_x - x + data.x.unwrap_or(0.0)) * mix_x;
+        y += (t_y - y + data.y.unwrap_or(0.0)) * mix_y;
+        let mut scale_x = p.scale_x;
+        let mut scale_y = p.scale_y;
+        if mix_scale_x != 0.0 && scale_x != 0.0 {
+            scale_x = (scale_x + (t_sx - scale_x + data.scale_x.unwrap_or(0.0)) * mix_scale_x) / scale_x;
+        }
+        if mix_scale_y != 0.0 && scale_y != 0.0 {
+            scale_y = (scale_y + (t_sy - scale_y + data.scale_y.unwrap_or(0.0)) * mix_scale_y) / scale_y;
+        }
+        let mut shear_y = p.shear_y;
+        if mix_shear_y != 0.0 {
+            shear_y += (t_shy - shear_y + data.shear_y.unwrap_or(0.0)) * mix_shear_y;
+        }
+        let shear_x = p.shear_x;
+        let pose = Pose { x, y, rotation, scale_x, scale_y, shear_x, shear_y };
+        self.bones[bone].pose = pose;
+        self.compute_world_with(bone, pose);
+        self.update_children(bone);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transform_relative_local(
+        &mut self,
+        bone: usize,
+        target: usize,
+        data: &crate::model::TransformData,
+        mix_rotate: f64,
+        mix_x: f64,
+        mix_y: f64,
+        mix_scale_x: f64,
+        mix_scale_y: f64,
+        mix_shear_y: f64,
+    ) {
+        let (t_rot, t_x, t_y, t_sx, t_sy, t_shy) = {
+            let p = self.bones[target].pose;
+            (p.rotation, p.x, p.y, p.scale_x, p.scale_y, p.shear_y)
+        };
+        let p = self.bones[bone].pose;
+        let rotation = p.rotation + (t_rot + data.rotation.unwrap_or(0.0)) * mix_rotate;
+        let x = p.x + (t_x + data.x.unwrap_or(0.0)) * mix_x;
+        let y = p.y + (t_y + data.y.unwrap_or(0.0)) * mix_y;
+        let scale_x = p.scale_x * ((t_sx - 1.0 + data.scale_x.unwrap_or(0.0)) * mix_scale_x + 1.0);
+        let scale_y = p.scale_y * ((t_sy - 1.0 + data.scale_y.unwrap_or(0.0)) * mix_scale_y + 1.0);
+        let shear_y = p.shear_y + (t_shy + data.shear_y.unwrap_or(0.0)) * mix_shear_y;
+        let shear_x = p.shear_x;
+        let pose = Pose { x, y, rotation, scale_x, scale_y, shear_x, shear_y };
+        self.bones[bone].pose = pose;
+        self.compute_world_with(bone, pose);
+        self.update_children(bone);
+    }
+
+    /// Recover the local pose from a world matrix the constraint has edited.
+    ///
+    /// Ported from `Bone.updateAppliedTransform`. Without it the next constraint and
+    /// the child bones read a pose that no longer matches the world matrix.
+    fn update_applied_transform(&mut self, bone: usize) {
+        let m = self.bones[bone].mat;
+        let Some(parent) = self.bones[bone].parent else {
+            let pose = Pose {
+                x: m.world_x,
+                y: m.world_y,
+                rotation: m.c.atan2(m.a) * DEG,
+                scale_x: (m.a * m.a + m.c * m.c).sqrt(),
+                scale_y: (m.b * m.b + m.d * m.d).sqrt(),
+                shear_x: 0.0,
+                shear_y: (m.a * m.b + m.c * m.d).atan2(m.a * m.d - m.b * m.c) * DEG,
+            };
+            self.bones[bone].pose = pose;
+            return;
+        };
+        let pm = self.bones[parent].mat;
+        let (mut pa, mut pb, mut pc, mut pd) = (pm.a, pm.b, pm.c, pm.d);
+        let mut pid = 1.0 / (pa * pd - pb * pc);
+        let mut ia = pd * pid;
+        let mut ib = pb * pid;
+        let mut ic = pc * pid;
+        let mut id = pa * pid;
+        let dx = m.world_x - pm.world_x;
+        let dy = m.world_y - pm.world_y;
+        let ax = dx * ia - dy * ib;
+        let ay = dy * id - dx * ic;
+
+        let (ra, rb, rc, rd);
+        if self.bones[bone].inherit == Inherit::OnlyTranslation {
+            ra = m.a;
+            rb = m.b;
+            rc = m.c;
+            rd = m.d;
+        } else {
+            if self.bones[bone].inherit == Inherit::NoRotationOrReflection {
+                let s = (pa * pd - pb * pc).abs() / (pa * pa + pc * pc);
+                pb = -pc * s;
+                pd = pa * s;
+                pid = 1.0 / (pa * pd - pb * pc);
+                ia = pd * pid;
+                ib = pb * pid;
+            } else if matches!(self.bones[bone].inherit, Inherit::NoScale | Inherit::NoScaleOrReflection) {
+                let cur = self.bones[bone].pose.rotation * RAD;
+                let (cos, sin) = (cur.cos(), cur.sin());
+                pa = pa * cos + pb * sin;
+                pc = pc * cos + pd * sin;
+                let mut s = (pa * pa + pc * pc).sqrt();
+                if s > 0.00001 {
+                    s = 1.0 / s;
                 }
-            }
-            if scale_mix > 0.0 {
-                let (t_sx, t_sy) = (self.bones[target].pose.scale_x, self.bones[target].pose.scale_y);
-                let (s_sx, s_sy) = (self.bones[target].setup.scale_x, self.bones[target].setup.scale_y);
-                let (sx, sy) = if relative {
-                    (if s_sx != 0.0 { t_sx / s_sx } else { 1.0 }, if s_sy != 0.0 { t_sy / s_sy } else { 1.0 })
-                } else {
-                    (t_sx, t_sy)
-                };
-                if uniform {
-                    let k = (sx + sy) * 0.5;
-                    self.bones[b].pose.scale_x = lerp(self.bones[b].pose.scale_x, self.bones[b].pose.scale_x * k, scale_mix);
-                } else {
-                    self.bones[b].pose.scale_x = lerp(self.bones[b].pose.scale_x, self.bones[b].pose.scale_x * sx, scale_mix);
-                    self.bones[b].pose.scale_y = lerp(self.bones[b].pose.scale_y, self.bones[b].pose.scale_y * sy, scale_mix);
+                pa *= s;
+                pc *= s;
+                let mut s = (pa * pa + pc * pc).sqrt();
+                if self.bones[bone].inherit == Inherit::NoScale && (pid < 0.0) {
+                    s = -s;
                 }
+                let r = std::f64::consts::FRAC_PI_2 + pc.atan2(pa);
+                pb = r.cos() * s;
+                pd = r.sin() * s;
+                pid = 1.0 / (pa * pd - pb * pc);
+                ia = pd * pid;
+                ib = pb * pid;
+                ic = pc * pid;
+                id = pa * pid;
             }
-            if shear_mix > 0.0 {
-                let want = if relative {
-                    self.bones[b].pose.shear_y + (self.bones[target].pose.shear_y - self.bones[target].setup.shear_y)
-                } else {
-                    self.bones[target].pose.shear_y
-                };
-                self.bones[b].pose.shear_y = lerp(self.bones[b].pose.shear_y, want, shear_mix);
-            }
-            self.update_from(b);
+            ra = ia * m.a - ib * m.c;
+            rb = ia * m.b - ib * m.d;
+            rc = id * m.c - ic * m.a;
+            rd = id * m.d - ic * m.b;
+        }
+
+        let shear_x = 0.0;
+        let scale_x = (ra * ra + rc * rc).sqrt();
+        let (scale_y, shear_y, rotation);
+        if scale_x > 0.0001 {
+            let det = ra * rd - rb * rc;
+            scale_y = det / scale_x;
+            shear_y = -(ra * rb + rc * rd).atan2(det) * DEG;
+            rotation = rc.atan2(ra) * DEG;
+        } else {
+            scale_y = (rb * rb + rd * rd).sqrt();
+            shear_y = 0.0;
+            rotation = 90.0 - rd.atan2(rb) * DEG;
+        }
+        let pose = Pose { x: ax, y: ay, rotation, scale_x, scale_y, shear_x, shear_y };
+        self.bones[bone].pose = pose;
+        let _ = scale_y;
+    }
+
+    /// Recompute the children of a bone without touching the bone itself.
+    fn update_children(&mut self, bone: usize) {
+        for child in self.bones[bone].children.clone() {
+            self.compute_world(child);
+            self.update_children(child);
         }
     }
 
@@ -1132,16 +1802,19 @@ impl<'a> Skeleton<'a> {
         if position_mode == "percent" {
             position *= total;
         }
+        // Walk the flattened polyline. `lengths[i]` is the distance from point `i`
+        // to point `i + 1`, so the segment being sampled starts at `i`.
         let at = |dist: f64| -> (f64, f64, f64) {
             let mut remain = clamp(dist, 0.0, total);
             for i in 0..lengths.len() {
-                if remain <= lengths[i] || i == lengths.len() - 1 {
-                    let f = if lengths[i] != 0.0 { remain / lengths[i] } else { 0.0 };
+                let seg = lengths[i];
+                if remain <= seg || i == lengths.len() - 1 {
+                    let f = if seg != 0.0 { (remain / seg).clamp(0.0, 1.0) } else { 0.0 };
                     let (x0, y0) = (pts[i * 2], pts[i * 2 + 1]);
                     let (x1, y1) = (pts[i * 2 + 2], pts[i * 2 + 3]);
                     return (lerp(x0, x1, f), lerp(y0, y1, f), (y1 - y0).atan2(x1 - x0));
                 }
-                remain -= lengths[i];
+                remain -= seg;
             }
             (pts[0], pts[1], 0.0)
         };
@@ -1213,13 +1886,13 @@ impl<'a> Skeleton<'a> {
                 }
             }
             if let Some(keys) = &tl.scale {
-                // A scale key is a factor of the setup scale. The runtime keeps the
-                // sign of the setup value when mixing, so a mirrored bone stays
-                // mirrored.
-                if let Some(v) = eval_f64(keys, F64Prop::X, time) {
+                // A scale key is a factor of the setup scale, and a key that omits
+                // x/y means the factor is 1 there. The sign of the setup value is
+                // kept, so a mirrored bone stays mirrored.
+                if let Some(v) = eval_f64_default(keys, F64Prop::X, time, 1.0) {
                     self.bones[bi].pose.scale_x = v * setup.scale_x;
                 }
-                if let Some(v) = eval_f64(keys, F64Prop::Y, time) {
+                if let Some(v) = eval_f64_default(keys, F64Prop::Y, time, 1.0) {
                     self.bones[bi].pose.scale_y = v * setup.scale_y;
                 }
             }
@@ -1468,6 +2141,29 @@ impl<'a> Skeleton<'a> {
     pub fn attachment_geometries(&self) -> Vec<AttachmentGeometry> {
         self.draw_order_slots().into_iter().filter_map(|s| self.attachment_geometry(s)).collect()
     }
+}
+
+
+/// Fold an angle in degrees into `(-180, 180]`, the way the reference does before
+/// applying an IK correction so a bone never spins the long way round.
+fn wrap180(mut degrees: f64) -> f64 {
+    if degrees > 180.0 {
+        degrees -= 360.0;
+    } else if degrees < -180.0 {
+        degrees += 360.0;
+    }
+    degrees
+}
+
+
+/// Fold an angle in radians into `(-pi, pi]`, matching the reference's wrap.
+fn wrap_pi(mut r: f64) -> f64 {
+    if r > std::f64::consts::PI {
+        r -= std::f64::consts::TAU;
+    } else if r < -std::f64::consts::PI {
+        r += std::f64::consts::TAU;
+    }
+    r
 }
 
 fn topo_order(bones: &[Bone]) -> Vec<usize> {

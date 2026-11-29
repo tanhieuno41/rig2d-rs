@@ -112,7 +112,9 @@ pub struct BoneData {
     pub inherit_rotation: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inherit_scale: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // The format calls this inherit; 	ransform is the editor's name for the
+    // same thing, so it is spelled out for serde.
+    #[serde(rename = "inherit", skip_serializing_if = "Option::is_none")]
     pub transform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<String>,
@@ -216,6 +218,10 @@ pub struct TransformData {
     pub scale_mix: Option<f64>,
     #[serde(rename = "mixShearY", alias = "shearMix", skip_serializing_if = "Option::is_none")]
     pub shear_mix: Option<f64>,
+    #[serde(rename = "mixY", skip_serializing_if = "Option::is_none")]
+    pub mix_y: Option<f64>,
+    #[serde(rename = "mixScaleY", skip_serializing_if = "Option::is_none")]
+    pub mix_scale_y: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -147,6 +147,8 @@ pub fn set_curve<K: Keyframe>(key: &mut K, curve: Option<&Curve>) {
 #[serde(default)]
 pub struct AngleKey {
     pub time: f64,
+    /// 4.1+ spells a rotate value `value`; older exports wrote `angle`.
+    #[serde(alias = "value")]
     pub angle: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
@@ -411,8 +413,14 @@ impl DeformKey {
 /// Indices of the keys that actually define `prop`. Well-formed files key every
 /// property on every key, in which case this is simply every key; partial keys
 /// interpolate between the keys that do define it instead of producing garbage.
-fn defining<K: F64Props>(keys: &[K], prop: F64Prop) -> Vec<usize> {
-    (0..keys.len()).filter(|&i| keys[i].prop(prop).is_some()).collect()
+/// Every key in the timeline.
+///
+/// A key that omits a channel does not skip that channel: the format means the
+/// value is the timeline's default there (0, or 1 for scale). Keeping only the keys
+/// that spell the property out makes the sampler interpolate across the missing
+/// frames, which is what "the animation jumps around" looks like.
+fn defining<K: F64Props>(keys: &[K], _prop: F64Prop) -> Vec<usize> {
+    (0..keys.len()).collect()
 }
 
 fn segment<K: Keyframe>(keys: &[K], idx: &[usize], time: f64) -> Option<(usize, usize, f64)> {
@@ -437,23 +445,32 @@ fn segment<K: Keyframe>(keys: &[K], idx: &[usize], time: f64) -> Option<(usize, 
 /// Sample one numeric property. Mirrors the reference engine: before the first key
 /// and after the last key the value is held, never extrapolated.
 pub fn eval_f64<K: F64Props>(keys: &[K], prop: F64Prop, time: f64) -> Option<f64> {
+    eval_f64_default(keys, prop, time, 0.0)
+}
+
+/// Sample a channel whose omitted keys mean `default` rather than zero.
+///
+/// A scale timeline is the case that matters: a key with no `x` means the scale is
+/// 1 there, so reading it as 0 collapses the bone.
+pub fn eval_f64_default<K: F64Props>(keys: &[K], prop: F64Prop, time: f64, default: f64) -> Option<f64> {
     let idx = defining(keys, prop);
     if idx.is_empty() {
         return None;
     }
     let first = &keys[idx[0]];
     if time <= first.time() {
-        return first.prop(prop);
+        return Some(first.prop(prop).unwrap_or(default));
     }
     let last = &keys[*idx.last().unwrap()];
     if time >= last.time() {
-        return last.prop(prop);
+        return Some(last.prop(prop).unwrap_or(default));
     }
     let (a, b, f) = segment(keys, &idx, time)?;
-    let va = keys[a].prop(prop).unwrap_or(0.0);
-    let vb = keys[b].prop(prop).unwrap_or(0.0);
+    let va = keys[a].prop(prop).unwrap_or(default);
+    let vb = keys[b].prop(prop).unwrap_or(default);
     Some(va + (vb - va) * f)
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BoolProp {
     BendPositive,
@@ -682,13 +699,47 @@ mod tests {
     }
 
     #[test]
-    fn mixed_key_sets_skip_keys_that_lack_the_property() {
+    fn a_key_that_omits_a_channel_means_zero_there() {
+        // The format writes a channel only when it changes; the frames in between are
+        // zero (or the given default), never a gap in the timeline. Skipping those
+        // keys is what makes an animation jump.
         let keys = vec![
             ConstraintKey { time: 0.0, mix: Some(1.0), ..Default::default() },
             ConstraintKey { time: 1.0, softness: Some(0.5), ..Default::default() },
         ];
-        assert_eq!(eval_f64(&keys, F64Prop::Mix, 0.5), Some(1.0));
-        assert_eq!(eval_f64(&keys, F64Prop::Softness, 0.5), Some(0.5));
-        assert_eq!(eval_f64(&keys, F64Prop::Compress, 0.5), None);
+        // `mix` is 1 at 0 s and 0 at 1 s (the second key omits it), so halfway is 0.5.
+        assert_eq!(eval_f64(&keys, F64Prop::Mix, 0.5), Some(0.5));
+        assert_eq!(eval_f64(&keys, F64Prop::Mix, 0.0), Some(1.0));
+        assert_eq!(eval_f64(&keys, F64Prop::Mix, 1.0), Some(0.0));
+        // `softness` is 0 at 0 s and 0.5 at 1 s.
+        assert_eq!(eval_f64(&keys, F64Prop::Softness, 0.5), Some(0.25));
+        // A channel no key mentions is flat zero, not absent.
+        assert_eq!(eval_f64(&keys, F64Prop::Compress, 0.5), Some(0.0));
+    }
+
+    #[test]
+    fn a_scale_timeline_defaults_to_one() {
+        // Scale is the one channel whose omitted value is 1: reading it as 0
+        // collapses the bone.
+        let keys = vec![
+            XYKey { time: 0.0, x: 1.0, y: 1.0, curve: None },
+            XYKey { time: 1.0, x: 1.0, y: 1.0, curve: None },
+        ];
+        assert_eq!(eval_f64_default(&keys, F64Prop::X, 0.5, 1.0), Some(1.0));
+        let sparse = vec![
+            XYKey { time: 0.0, x: 2.0, y: 1.0, curve: None },
+            XYKey { time: 1.0, x: 0.0, y: 0.0, curve: None },
+        ];
+        // The second key spells 0.0, so it stays 0 — the default only fills gaps.
+        assert_eq!(eval_f64_default(&sparse, F64Prop::X, 1.0, 1.0), Some(0.0));
+    }
+
+    #[test]
+    fn a_rotate_key_reads_both_spellings() {
+        // 4.1+ writes `value`, 3.8 wrote `angle`.
+        let modern: Vec<AngleKey> = serde_json::from_str(r#"[{"time":0,"value":36.08}]"#).unwrap();
+        assert_eq!(modern[0].angle, 36.08);
+        let legacy: Vec<AngleKey> = serde_json::from_str(r#"[{"time":0,"angle":7.3}]"#).unwrap();
+        assert_eq!(legacy[0].angle, 7.3);
     }
 }

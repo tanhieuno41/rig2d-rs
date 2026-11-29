@@ -667,6 +667,8 @@ pub fn read_skel(bytes: &[u8]) -> Result<Project, String> {
         let _mix_scale_y = if flags2 & 32 != 0 { r.f32()? } else { scale_mix };
         let shear_mix = if flags2 & 64 != 0 { r.f32()? } else { 1.0 };
         transform.push(TransformData {
+            mix_y: None,
+            mix_scale_y: None,
             name,
             bones: names,
             target,
