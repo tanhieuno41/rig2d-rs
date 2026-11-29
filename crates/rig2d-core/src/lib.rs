@@ -14,6 +14,7 @@ pub mod keys;
 pub mod model;
 pub mod ops;
 pub mod runtime;
+pub mod skel;
 
 pub use color::{format_color, parse_color};
 pub use model::{Project, SPINE_VERSION};
