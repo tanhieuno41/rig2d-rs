@@ -536,6 +536,31 @@ impl<'a> Skeleton<'a> {
         self.slots[slot].attachment_name.as_deref()
     }
 
+    /// The logical vertex count of a mesh-like attachment: the uv count when the
+    /// uvs are present, since that is what the editor, the runtimes and the wire
+    /// all agree on. A project whose `vertices` array is longer (an older export
+    /// that carried interior vertices) is trimmed to it.
+    pub fn vertex_count(att: &AttachmentData) -> usize {
+        if att.is_weighted() {
+            let groups = att.vertices.clone().unwrap_or_default();
+            let mut count = 0usize;
+            let mut i = 0usize;
+            while i < groups.len() {
+                let n = groups[i].max(0.0) as usize;
+                i += 1 + n * 4;
+                count += 1;
+            }
+            return count;
+        }
+        let uv = att.uvs.as_ref().map(|u| u.len() / 2).unwrap_or(0);
+        let flat = att.vertices.as_ref().map(|v| v.len() / 2).unwrap_or(0);
+        if uv > 0 {
+            uv
+        } else {
+            flat
+        }
+    }
+
     pub fn deform_for(&self, slot: usize, att: &AttachmentData) -> Option<&Vec<f64>> {
         if att.deform == Some(false) {
             return None;
@@ -1167,33 +1192,43 @@ impl<'a> Skeleton<'a> {
         }
         for (bone_name, tl) in &anim.bones {
             let Some(&bi) = self.bone_by_name.get(bone_name) else { continue };
+            // The three "relative" channels are offsets from the setup pose, and the
+            // one "scale" channel is a multiplier — exactly like the reference
+            // runtime's `getRelativeValue` / `getScaleValue`. Writing the key as an
+            // absolute value instead folds the bind pose away (a bone with a 135°
+            // setup angle and a 0.04° key would snap to 0.04°), which throws the
+            // whole rig apart on any project whose rest pose is not identity.
+            let setup = self.bones[bi].setup;
             if let Some(keys) = &tl.rotate {
                 if let Some(v) = eval_f64(keys, F64Prop::Angle, time) {
-                    self.bones[bi].pose.rotation = v;
+                    self.bones[bi].pose.rotation = setup.rotation + v;
                 }
             }
             if let Some(keys) = &tl.translate {
                 if let Some(v) = eval_f64(keys, F64Prop::X, time) {
-                    self.bones[bi].pose.x = v;
+                    self.bones[bi].pose.x = setup.x + v;
                 }
                 if let Some(v) = eval_f64(keys, F64Prop::Y, time) {
-                    self.bones[bi].pose.y = v;
+                    self.bones[bi].pose.y = setup.y + v;
                 }
             }
             if let Some(keys) = &tl.scale {
+                // A scale key is a factor of the setup scale. The runtime keeps the
+                // sign of the setup value when mixing, so a mirrored bone stays
+                // mirrored.
                 if let Some(v) = eval_f64(keys, F64Prop::X, time) {
-                    self.bones[bi].pose.scale_x = v;
+                    self.bones[bi].pose.scale_x = v * setup.scale_x;
                 }
                 if let Some(v) = eval_f64(keys, F64Prop::Y, time) {
-                    self.bones[bi].pose.scale_y = v;
+                    self.bones[bi].pose.scale_y = v * setup.scale_y;
                 }
             }
             if let Some(keys) = &tl.shear {
                 if let Some(v) = eval_f64(keys, F64Prop::X, time) {
-                    self.bones[bi].pose.shear_x = v;
+                    self.bones[bi].pose.shear_x = setup.shear_x + v;
                 }
                 if let Some(v) = eval_f64(keys, F64Prop::Y, time) {
-                    self.bones[bi].pose.shear_y = v;
+                    self.bones[bi].pose.shear_y = setup.shear_y + v;
                 }
             }
         }
@@ -1297,7 +1332,11 @@ impl<'a> Skeleton<'a> {
 
     // --- geometry -----------------------------------------------------------
     pub fn att_local_vertices(&self, slot: usize, att: &AttachmentData) -> Vec<f64> {
-        let src = att.vertices.clone().unwrap_or_default();
+        let mut src = att.vertices.clone().unwrap_or_default();
+        let count = Self::vertex_count(att);
+        if !att.is_weighted() && count > 0 && src.len() > count * 2 {
+            src.truncate(count * 2);
+        }
         let Some(deform) = self.deform_for(slot, att) else { return src };
         // Weighted meshes carry bone weights in `vertices`; their deform offset is
         // applied in bone space while skinning (see `mesh_world_vertices`).
@@ -1330,7 +1369,15 @@ impl<'a> Skeleton<'a> {
                     let bi = groups[i].max(0.0) as usize;
                     let (vx, vy, w) = (groups[i + 1], groups[i + 2], groups[i + 3]);
                     i += 4;
-                    let b = bone_refs.get(bi).and_then(|o| *o).and_then(|ix| self.bones.get(ix)).or_else(|| self.bones.get(bi));
+                    // The index addresses this attachment's own ones list. When a
+                    // 4.2 mesh carries no such list the file stores skeleton bone
+                    // indices instead, so fall back to the skeleton order — without
+                    // it every vertex collapses onto the origin.
+                    let b = bone_refs
+                        .get(bi)
+                        .and_then(|o| *o)
+                        .and_then(|ix| self.bones.get(ix))
+                        .or_else(|| self.bones.get(bi));
                     if let Some(b) = b {
                         x += (b.mat.a * vx + b.mat.b * vy + b.mat.world_x) * w;
                         y += (b.mat.c * vx + b.mat.d * vy + b.mat.world_y) * w;

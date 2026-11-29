@@ -142,12 +142,15 @@ pub fn demo_rig() -> Project {
         for (t, deg) in frames {
             keys::key_bone_rotate(&mut p, anim, "torso", t, deg, bezier.as_ref());
             keys::key_bone_rotate(&mut p, anim, "armFront", t, -deg * 1.5 - 20.0, bezier.as_ref());
-            keys::key_bone_rotate(&mut p, anim, "armBack", t, deg * 1.5 + 190.0, bezier.as_ref());
+            keys::key_bone_rotate(&mut p, anim, "armBack", t, deg * 1.5, bezier.as_ref());
         }
     }
+    // These are offsets from the setup pose, which is how the format stores bone
+    // rotation: a leg whose bind angle is -95 is swung by the key value, not set to
+    // it.
     for (t, deg) in [(0.0, 0.0), (0.25, 22.0), (0.5, 0.0), (0.75, -22.0), (1.0, 0.0)] {
-        keys::key_bone_rotate(&mut p, "walk", "legFront", t, -95.0 + deg, None);
-        keys::key_bone_rotate(&mut p, "walk", "legBack", t, -105.0 - deg, None);
+        keys::key_bone_rotate(&mut p, "walk", "legFront", t, deg, None);
+        keys::key_bone_rotate(&mut p, "walk", "legBack", t, -deg, None);
         keys::key_bone_rotate(&mut p, "walk", "shinFront", t, (-deg).max(0.0), None);
         keys::key_bone_rotate(&mut p, "walk", "shinBack", t, deg.max(0.0), None);
         keys::key_bone_xy(
@@ -240,10 +243,47 @@ pub fn key_pose(project: &mut Project, anim: &str, sample: &PoseSample, time: f6
     }
     let mut n = 0;
     for (name, rotation, x, y, scale_x, scale_y, shear_x, shear_y) in &sample.bones {
-        keys::key_bone_rotate(project, anim, name, time, round_to(*rotation, 4), curve);
-        keys::key_bone_xy(project, anim, name, BoneChannel::Translate, time, round_to(*x, 4), round_to(*y, 4), curve);
-        keys::key_bone_xy(project, anim, name, BoneChannel::Scale, time, round_to(*scale_x, 3), round_to(*scale_y, 3), curve);
-        keys::key_bone_xy(project, anim, name, BoneChannel::Shear, time, round_to(*shear_x, 4), round_to(*shear_y, 4), curve);
+        // The sample holds the *pose*, while the file stores what a key adds to the
+        // bind pose: rotation/translate/shear are offsets and scale is a factor. A
+        // key written from the absolute pose folds the bind pose into the animation,
+        // so the same rig snaps to a different shape the moment it is played back.
+        let setup = project
+            .bones
+            .iter()
+            .find(|b| &b.name == name)
+            .map(|b| (b.rotation(), b.x(), b.y(), b.scale_x(), b.scale_y(), b.shear_x(), b.shear_y()));
+        let Some((s_rot, s_x, s_y, s_sx, s_sy, s_shx, s_shy)) = setup else { continue };
+        keys::key_bone_rotate(project, anim, name, time, round_to(rotation - s_rot, 4), curve);
+        keys::key_bone_xy(
+            project,
+            anim,
+            name,
+            BoneChannel::Translate,
+            time,
+            round_to(x - s_x, 4),
+            round_to(y - s_y, 4),
+            curve,
+        );
+        keys::key_bone_xy(
+            project,
+            anim,
+            name,
+            BoneChannel::Scale,
+            time,
+            round_to(if s_sx != 0.0 { scale_x / s_sx } else { *scale_x }, 4),
+            round_to(if s_sy != 0.0 { scale_y / s_sy } else { *scale_y }, 4),
+            curve,
+        );
+        keys::key_bone_xy(
+            project,
+            anim,
+            name,
+            BoneChannel::Shear,
+            time,
+            round_to(shear_x - s_shx, 4),
+            round_to(shear_y - s_shy, 4),
+            curve,
+        );
         n += 4;
     }
     for (name, attachment, color, dark) in &sample.slots {

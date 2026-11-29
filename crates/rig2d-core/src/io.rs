@@ -81,6 +81,14 @@ pub fn parse_atlas(text: &str) -> AtlasFile {
                     r.x = n(0);
                     r.y = n(1);
                 }
+                // 4.2 exports write one packed ounds: x, y, w, h line where older
+                // ones wrote xy and size.
+                "bounds" => {
+                    r.x = n(0);
+                    r.y = n(1);
+                    r.w = n(2);
+                    r.h = n(3);
+                }
                 "orig" => {
                     r.orig_w = n(0);
                     r.orig_h = n(1);

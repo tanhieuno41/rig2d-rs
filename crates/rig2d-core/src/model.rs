@@ -361,7 +361,11 @@ pub struct AttachmentData {
     pub vertices: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bones: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The hull of a mesh. Spine's JSON writes this as the hull *length* (the hull
+    /// is the first N vertices); the binary format and some exporters write the
+    /// vertex list. Both are accepted, and the length is what gets written back so
+    /// an exported skeleton is readable by the official runtimes.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "se_hull", deserialize_with = "de_hull", default)]
     pub hull: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges: Option<Vec<u32>>,
@@ -382,6 +386,81 @@ pub struct AttachmentData {
     /// Anything a newer editor version adds, preserved verbatim.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+
+
+/// Normalise the skeleton shapes older editors exported, so one typed model reads
+/// every Spine version's JSON.
+///
+/// * Until 4.0 a key's bezier curve was flattened onto the key: `{"curve": 0.33,
+///   "c2": 0, "c3": 0.66, "c4": 1}` instead of `"curve": [0.33, 0, 0.66, 1]`.
+/// * `"hull"` is a vertex count rather than a list (handled by `de_hull`).
+fn upgrade_legacy_shapes(root: &mut serde_json::Value) {
+    fn walk(node: &mut serde_json::Value) {
+        match node {
+            serde_json::Value::Object(map) => {
+                // A flattened bezier: four siblings whose first channel is `curve`.
+                let flattened = ["c2", "c3", "c4"].iter().all(|k| map.get(*k).is_some_and(|v| v.is_number()))
+                    && map.get("curve").is_some_and(|v| v.is_number());
+                if flattened {
+                    let points: Vec<serde_json::Value> = ["curve", "c2", "c3", "c4"]
+                        .iter()
+                        .map(|k| map.remove(*k).unwrap_or(serde_json::Value::from(0.0)))
+                        .collect();
+                    map.insert("curve".to_string(), serde_json::Value::Array(points));
+                }
+                for value in map.values_mut() {
+                    walk(value);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    walk(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(root);
+}
+
+/// Write a hull as the vertex count Spine's JSON uses (`"hull": 12`).
+fn se_hull<S: serde::Serializer>(hull: &Option<Vec<u32>>, s: S) -> Result<S::Ok, S::Error> {
+    match hull {
+        Some(list) => s.serialize_u64(list.len() as u64),
+        None => s.serialize_none(),
+    }
+}
+
+/// Read either `"hull": 12` (a count) or `"hull": [0, 1, 2]` (an explicit list).
+fn de_hull<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u32>>, D::Error> {
+    use serde::de::{Error, Unexpected, Visitor};
+    struct HullVisitor;
+    impl<'de> Visitor<'de> for HullVisitor {
+        type Value = Option<Vec<u32>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a hull vertex count or a list of hull vertex indices")
+        }
+        fn visit_u64<E: Error>(self, count: u64) -> Result<Self::Value, E> {
+            Ok(Some((0..count.min(u32::MAX as u64) as u32).collect()))
+        }
+        fn visit_i64<E: Error>(self, count: i64) -> Result<Self::Value, E> {
+            if count < 0 {
+                return Err(E::invalid_value(Unexpected::Signed(count), &self));
+            }
+            self.visit_u64(count as u64)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(index) = seq.next_element::<u32>()? {
+                out.push(index);
+            }
+            Ok(Some(out))
+        }
+    }
+    // The field is absent or a plain value; #[serde(default)] covers absence.
+    d.deserialize_any(HullVisitor)
 }
 
 impl AttachmentData {
@@ -409,8 +488,29 @@ impl AttachmentData {
     pub fn scale_y(&self) -> f64 {
         self.scale_y.unwrap_or(1.0)
     }
+    /// Whether `vertices` is stored as weight groups.
+    ///
+    /// The 4.2 JSON has no `weightedmesh` type: a mesh is weighted by the shape of
+    /// its data, not by a marker. Each vertex is then
+    /// `count, (bone, x, y, weight) * count` instead of a bare `x, y` pair, which is
+    /// exactly what the reference reader tests for (one value per uv coordinate
+    /// means a plain list). Reading such a mesh as plain coordinates turns it into a
+    /// fan of triangles radiating from one point. The explicit types are still
+    /// honoured because the binary format and older exports use them.
     pub fn is_weighted(&self) -> bool {
-        matches!(self.kind(), AttachmentKind::Weightedmesh | AttachmentKind::Weightedlinkedmesh)
+        if matches!(self.kind(), AttachmentKind::Weightedmesh | AttachmentKind::Weightedlinkedmesh)
+            || self.bones.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            return true;
+        }
+        // The reference reader decides by length alone: a plain list has exactly one
+        // value per uv coordinate, and anything else is weight groups
+        // (count, (bone, x, y, weight) * count). Meshes exported with weights carry
+        // no marker at all, so nothing else identifies them.
+        match (self.vertices.as_ref(), self.uvs.as_ref()) {
+            (Some(v), Some(uvs)) => !uvs.is_empty() && v.len() != uvs.len(),
+            _ => false,
+        }
     }
 }
 
@@ -421,6 +521,53 @@ pub type AttachmentMap = BTreeMap<String, BTreeMap<String, AttachmentData>>;
 pub struct Skin {
     pub name: String,
     pub attachments: BTreeMap<String, BTreeMap<String, AttachmentData>>,
+}
+
+
+/// The skeleton declares events as `{"name": {int, float, string, audio, ...}}`.
+fn de_event_map<'de, D>(d: D) -> Result<Vec<EventData>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Map(BTreeMap<String, serde_json::Value>),
+        List(Vec<EventData>),
+    }
+    match Raw::deserialize(d)? {
+        // Some exporters wrote an array of events carrying their own name.
+        Raw::List(list) => Ok(list),
+        Raw::Map(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (name, body) in map {
+                let mut event: EventData = serde_json::from_value(body).map_err(D::Error::custom)?;
+                if event.name.is_empty() {
+                    event.name = name;
+                }
+                out.push(event);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn se_event_map<S>(events: &[EventData], s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = s.serialize_map(Some(events.len()))?;
+    for event in events {
+        // The name is the key, so it is not repeated inside the body.
+        let mut body = serde_json::to_value(event).map_err(serde::ser::Error::custom)?;
+        if let serde_json::Value::Object(ref mut obj) = body {
+            obj.remove("name");
+        }
+        map.serialize_entry(&event.name, &body)?;
+    }
+    map.end()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -441,6 +588,38 @@ pub struct EventData {
     pub balance: Option<f64>,
 }
 
+
+fn de_scale_keys<'de, D>(d: D) -> Result<Option<Vec<XYKey>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(default)]
+    struct Raw {
+        time: f64,
+        #[serde(default = "one")]
+        x: f64,
+        #[serde(default = "one")]
+        y: f64,
+        curve: Option<crate::curve::Curve>,
+    }
+    impl Default for Raw {
+        fn default() -> Self {
+            Raw { time: 0.0, x: 1.0, y: 1.0, curve: None }
+        }
+    }
+    let keys = Option::<Vec<Raw>>::deserialize(d)?;
+    Ok(keys.map(|list| {
+        list.into_iter()
+            .map(|k| XYKey { time: k.time, x: k.x, y: k.y, curve: k.curve })
+            .collect()
+    }))
+}
+
+fn one() -> f64 {
+    1.0
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BoneTimelines {
@@ -448,7 +627,10 @@ pub struct BoneTimelines {
     pub rotate: Option<Vec<AngleKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translate: Option<Vec<XYKey>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// A scale key's missing `x`/`y` mean 1, not 0 — the reference reader passes
+    /// `defaultValue = 1` for this timeline only. Reading them as zero collapses the
+    /// bone, which turns a rig into a fan of triangles radiating from one point.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "de_scale_keys")]
     pub scale: Option<Vec<XYKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shear: Option<Vec<XYKey>>,
@@ -475,35 +657,192 @@ pub struct SlotTimelines {
     pub attachment: Option<Vec<NameKey>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+
+impl Animation {
+    /// Fold a JSON `attachments` block into the flat views the engine uses.
+    ///
+    /// Two spellings exist. 4.1+ nests it `skin -> slot -> attachment -> {"deform":
+    /// [...]}`; an older exporter put the slot's name timeline straight there
+    /// (`slot -> [{"name": ...}]`). Both arrive here.
+    fn absorb_attachments(&mut self, value: serde_json::Value) -> Result<(), String> {
+        let serde_json::Value::Object(obj) = value else {
+            return Err("animation attachments must be an object".into());
+        };
+        for (key, value) in obj {
+            match value {
+                serde_json::Value::Array(_) => {
+                    let keys: Vec<NameKey> = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                    self.attachments.insert(key, keys);
+                }
+                serde_json::Value::Object(skins) => {
+                    for (_skin, slots) in skins {
+                        let Some(slots) = slots.as_object() else { continue };
+                        for (slot, attachments) in slots {
+                            let Some(attachments) = attachments.as_object() else { continue };
+                            for (attachment, body) in attachments {
+                                let Some(body) = body.as_object() else { continue };
+                                if let Some(keys) = body.get("attachment") {
+                                    let keys: Vec<NameKey> =
+                                        serde_json::from_value(keys.clone()).map_err(|e| e.to_string())?;
+                                    self.attachments.insert(slot.clone(), keys);
+                                }
+                                if let Some(keys) = body.get("deform") {
+                                    let keys: Vec<DeformKey> =
+                                        serde_json::from_value(keys.clone()).map_err(|e| e.to_string())?;
+                                    self.deform.entry(slot.clone()).or_default().insert(attachment.clone(), keys);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Animation {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Plain {
+            bones: BTreeMap<String, BoneTimelines>,
+            slots: BTreeMap<String, SlotTimelines>,
+            ik: BTreeMap<String, ConstraintTimelines>,
+            transform: BTreeMap<String, ConstraintTimelines>,
+            path: BTreeMap<String, ConstraintTimelines>,
+            physics: BTreeMap<String, ConstraintTimelines>,
+            /// The 3.8 spelling: deform.<slot>.<attachment> at the animation level.
+            deform: BTreeMap<String, BTreeMap<String, Vec<DeformKey>>>,
+            attachments: Option<serde_json::Value>,
+            draw_order: Option<Vec<DrawOrderKey>>,
+            events: Option<Vec<EventKey>>,
+        }
+        let p = Plain::deserialize(d)?;
+        let mut anim = Animation {
+            bones: p.bones,
+            slots: p.slots,
+            ik: p.ik,
+            transform: p.transform,
+            path: p.path,
+            physics: p.physics,
+            deform: p.deform,
+            attachments: BTreeMap::new(),
+            draw_order: p.draw_order,
+            events: p.events,
+        };
+        if let Some(value) = p.attachments {
+            anim.absorb_attachments(value).map_err(serde::de::Error::custom)?;
+        }
+        Ok(anim)
+    }
+}
+
+impl Serialize for Animation {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // A slot's attachment-name timeline belongs under `slots` in 4.1+; the
+        // internal flat field is folded back there so no reader has to know it.
+        let mut slots: BTreeMap<&String, SlotTimelines> =
+            self.slots.iter().map(|(k, v)| (k, v.clone())).collect();
+        for (slot, keys) in &self.attachments {
+            slots.entry(slot).or_default().attachment = Some(keys.clone());
+        }
+        // Deform timelines live under `attachments.<skin>.<slot>.<attachment>.deform`.
+        let mut skins: BTreeMap<String, BTreeMap<&String, BTreeMap<&String, serde_json::Value>>> = BTreeMap::new();
+        {
+            let mut skin: BTreeMap<&String, BTreeMap<&String, serde_json::Value>> = BTreeMap::new();
+            for (slot, attachments) in &self.deform {
+                let mut entry: BTreeMap<&String, serde_json::Value> = BTreeMap::new();
+                for (attachment, keys) in attachments {
+                    let mut body = serde_json::Map::new();
+                    body.insert("deform".into(), serde_json::to_value(keys).map_err(serde::ser::Error::custom)?);
+                    entry.insert(attachment, serde_json::Value::Object(body));
+                }
+                skin.insert(slot, entry);
+            }
+            if !skin.is_empty() {
+                skins.insert("default".into(), skin);
+            }
+        }
+
+        let mut map = s.serialize_map(None)?;
+        if !self.bones.is_empty() {
+            map.serialize_entry("bones", &self.bones)?;
+        }
+        if !slots.is_empty() {
+            map.serialize_entry("slots", &slots)?;
+        }
+        for (name, group) in [
+            ("ik", &self.ik),
+            ("transform", &self.transform),
+            ("path", &self.path),
+            ("physics", &self.physics),
+        ] {
+            if !group.is_empty() {
+                map.serialize_entry(name, group)?;
+            }
+        }
+        if !skins.is_empty() {
+            map.serialize_entry("attachments", &skins)?;
+        }
+        if let Some(order) = &self.draw_order {
+            map.serialize_entry("drawOrder", order)?;
+        }
+        if let Some(events) = &self.events {
+            map.serialize_entry("events", events)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConstraintTimelines {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<ConstraintKey>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+/// An animation's constraint channel is the key array itself — `"aim-ik": [{...}]`
+/// — not an object wrapping it. Both spellings are accepted so a file written by
+/// an older tool still loads.
+impl Serialize for ConstraintTimelines {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.timeline {
+            Some(keys) => keys.serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ConstraintTimelines {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Keys(Vec<ConstraintKey>),
+            Wrapped { timeline: Option<Vec<ConstraintKey>> },
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Keys(keys) => ConstraintTimelines { timeline: Some(keys) },
+            Raw::Wrapped { timeline } => ConstraintTimelines { timeline },
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Animation {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bones: BTreeMap<String, BoneTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, SlotTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ik: BTreeMap<String, ConstraintTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub transform: BTreeMap<String, ConstraintTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub path: BTreeMap<String, ConstraintTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub physics: BTreeMap<String, ConstraintTimelines>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deform: BTreeMap<String, BTreeMap<String, Vec<DeformKey>>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Slot attachment-name timelines. Written under `slots.<slot>.attachment`,
+    /// which is where 4.1+ keeps them; read from `attachments` as well, since an
+    /// older exporter put them there.
     pub attachments: BTreeMap<String, Vec<NameKey>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub draw_order: Option<Vec<DrawOrderKey>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<EventKey>>,
 }
 
@@ -589,7 +928,12 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub physics: Vec<PhysicsData>,
     pub skins: Vec<Skin>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "se_event_map",
+        deserialize_with = "de_event_map"
+    )]
     pub events: Vec<EventData>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub animations: BTreeMap<String, Animation>,
@@ -615,7 +959,9 @@ impl Project {
     }
 
     pub fn from_json_str(text: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text)
+        let mut value: serde_json::Value = serde_json::from_str(text)?;
+        upgrade_legacy_shapes(&mut value);
+        serde_json::from_value(value)
     }
 
     /// Repair broken references so the engine never has to defend against them,
@@ -664,7 +1010,9 @@ impl Project {
     pub fn to_skeleton_json(&self, pretty: bool, version: &str) -> Result<String, serde_json::Error> {
         let mut out = self.clone();
         out.editor = EditorState::default();
-        out.skeleton.spine = if version == SPINE_VERSION { None } else { Some(version.to_string()) };
+        // `skeleton.spine` is not optional in practice: a reader that does not find
+        // it has to guess the layout, and Spine refuses a file it cannot version.
+        out.skeleton.spine = Some(version.to_string());
         if pretty {
             serde_json::to_string_pretty(&out)
         } else {
@@ -781,7 +1129,9 @@ mod tests {
         assert!(!json.contains("editor"));
         assert!(!json.contains("animations"));
         assert!(!json.contains("ik"));
-        assert!(!json.contains("spine"), "version is implied when it matches: {json}");
+        // A skeleton without a version is a skeleton every reader has to guess at,
+        // and Spine refuses one it cannot version, so the field is always written.
+        assert!(json.contains("\"spine\":\"4.2.43\""), "the version is always written: {json}");
         let other = p.to_skeleton_json(false, "4.1.24").unwrap();
         assert!(other.contains("\"spine\":\"4.1.24\""));
         let back = Project::from_json_str(&json).unwrap();

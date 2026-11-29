@@ -14,6 +14,9 @@ pub enum Curve {
 
 impl Serialize for Curve {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // One channel: the four control points on their own. Multi-channel keys
+        // need one block of four *per channel*, which the key types below do with
+        // `se_curve_channels`.
         match self {
             Curve::Stepped => s.serialize_str("stepped"),
             Curve::Linear => s.serialize_str("linear"),
@@ -22,18 +25,60 @@ impl Serialize for Curve {
     }
 }
 
+/// Write a curve for a timeline with `CHANNELS` channels.
+///
+/// The JSON format lays the control points out as one run of four per channel
+/// (`readCurve` indexes `curve.get(value << 2)`), so a `translate` key carries two
+/// runs and a two-colour key carries eight. The model keeps a single shared curve
+/// — which is what 3.8 wrote and what an editor produces when the channels are
+/// linked — so the same four points are repeated. A shorter array makes every
+/// reader after the first channel read the wrong numbers.
+fn se_curve_channels<S: Serializer, const CHANNELS: usize>(
+    curve: &Option<Curve>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match curve {
+        None => s.serialize_none(),
+        Some(Curve::Stepped) => s.serialize_str("stepped"),
+        Some(Curve::Linear) => s.serialize_str("linear"),
+        Some(Curve::Bezier(c)) => {
+            let mut out = Vec::with_capacity(CHANNELS * 4);
+            for _ in 0..CHANNELS {
+                out.extend_from_slice(c);
+            }
+            out.serialize(s)
+        }
+    }
+}
+
+pub(crate) fn se_curve2<S: Serializer>(c: &Option<Curve>, s: S) -> Result<S::Ok, S::Error> {
+    se_curve_channels::<S, 2>(c, s)
+}
+
+pub(crate) fn se_curve4<S: Serializer>(c: &Option<Curve>, s: S) -> Result<S::Ok, S::Error> {
+    se_curve_channels::<S, 4>(c, s)
+}
+
+pub(crate) fn se_curve8<S: Serializer>(c: &Option<Curve>, s: S) -> Result<S::Ok, S::Error> {
+    se_curve_channels::<S, 8>(c, s)
+}
+
 impl<'de> Deserialize<'de> for Curve {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Raw {
             Name(String),
-            Bezier([f64; 4]),
+            Bezier(Vec<f64>),
         }
         Ok(match Raw::deserialize(d)? {
             Raw::Name(n) if n == "stepped" => Curve::Stepped,
             Raw::Name(_) => Curve::Linear,
-            Raw::Bezier(c) => Curve::Bezier(c),
+            Raw::Bezier(c) if c.len() >= 4 => Curve::Bezier([c[0], c[1], c[2], c[3]]),
+            // A three-point curve is what an older exporter wrote when the second
+            // control point sat on the end key; the missing pair is its mirror.
+            Raw::Bezier(c) if c.len() == 3 => Curve::Bezier([c[0], c[1], 1.0, c[2]]),
+            Raw::Bezier(_) => Curve::Linear,
         })
     }
 }
@@ -113,7 +158,7 @@ pub struct XYKey {
     pub time: f64,
     pub x: f64,
     pub y: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "se_curve2")]
     pub curve: Option<Curve>,
 }
 
@@ -121,7 +166,9 @@ pub struct XYKey {
 #[serde(default)]
 pub struct NameKey {
     pub time: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `null` is meaningful here: it is the key that hides the slot's attachment.
+    /// Writing it away would turn "hide at 0.5 s" into "leave whatever is there",
+    /// so the field is always present.
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
@@ -133,7 +180,7 @@ pub struct ColorKey {
     pub time: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "se_curve4")]
     pub curve: Option<Curve>,
 }
 
@@ -147,7 +194,7 @@ pub struct TwoColorKey {
     pub light: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "se_curve8")]
     pub curve: Option<Curve>,
 }
 
@@ -159,7 +206,7 @@ pub struct DeformKey {
     pub offset: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vertices: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "se_curve2")]
     pub curve: Option<Curve>,
 }
 
