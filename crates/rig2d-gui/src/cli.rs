@@ -42,7 +42,12 @@ OPTIONS:
   -m, --clean     clean the animations before exporting
   -p, --pack      page size as WxH, default 2048x2048
   -h, --help      show this text
+  -V, --version   print the version
 ";
+
+/// The version this binary was built from, so a release can be identified without
+/// opening the editor.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Entry point shared with main.rs: the editor when there are no arguments,
 /// the CLI otherwise.
@@ -56,6 +61,10 @@ pub fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("rig2d {VERSION}");
+        return std::process::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
@@ -417,6 +426,13 @@ mod tests {
         assert!(run(&args("nope")).is_err(), "an unknown command is reported");
         assert!(parse(&args("export -z")).is_err(), "unknown flags are reported");
         assert!(parse(&args("export -p 12")).is_err(), "the page size needs WxH");
+    }
+
+    #[test]
+    fn the_version_is_the_package_version() {
+        // A release must be identifiable from the binary alone.
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!VERSION.is_empty());
     }
 
     #[test]

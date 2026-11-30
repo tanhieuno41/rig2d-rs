@@ -136,12 +136,12 @@ reference/          the JavaScript editor this port was measured against (fixtur
 ## Verification
 
 ```
-crates/rig2d-core   45 unit tests
+crates/rig2d-core   48 unit tests
                     +  1 differential test against a reference engine
                     + 22 binary `.skel` conformance tests
                     +  4 keying round-trip tests
                     +  8 Spine-compatibility tests, run against Spine's own 4.2 export
-crates/rig2d-gui    33 tests: session logic, preferences (including a BOM-preference
+crates/rig2d-gui    34 tests: session logic, preferences (including a BOM-preference
                     file), dropped files, every panel and ViewPane rendered headlessly,
                     tool behaviour, ghosting, preview mixing, playback transport,
                     atlas UVs, curve modes, mesh/path editing, CLI parsing,
